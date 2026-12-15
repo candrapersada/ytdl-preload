@@ -456,10 +456,10 @@ if platform_is_windows then
 	restrictFilenames = "--windows-filenames"
 end
 
--- mp.register_event("file-loaded", DL)
-mp.register_event("start-file", function()
-    mp.add_timeout(0.5, DL)
-end)
+mp.register_event("file-loaded", DL)
+-- mp.register_event("start-file", function()
+--    mp.add_timeout(0.5, DL)
+-- end)
 
 local function deletePreload(file)
 	if file:find("%.NA%s?$") then
