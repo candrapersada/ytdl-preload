@@ -458,7 +458,7 @@ end
 
 -- mp.register_event("file-loaded", DL)
 mp.register_event("start-file", function()
-    mp.add_timeout(1.0, DL)
+    mp.add_timeout(0.5, DL)
 end)
 
 local function deletePreload(file)
