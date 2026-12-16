@@ -185,6 +185,7 @@ local function load_files(dtitle, fdestination)
 	mp.commandv("playlist_remove", nextIndex + 1)
 	caught = true
 	title = ""
+	fAudio = ""
 end
 
 local nextFile = ""
