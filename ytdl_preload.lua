@@ -161,6 +161,7 @@ end
 --end ytdl_hook
 
 local title = ""
+local cleanTitle = ""
 local destination = ""
 local fVideo = ""
 local fAudio = ""
@@ -177,14 +178,20 @@ local function load_files(dtitle, fdestination)
 	end
 	waiter:kill()
 	waits = 0
+	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
+	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", ""):gsub('"', '\\"')
+	if displayTitle == "" then
+		displayTitle = rawTitle:gsub('"', '\\"')
+	end
 	mp.command_native({ name = "loadfile" ,
 		url = fdestination .. ".mkv",
 		flags = "insert-at",
 		index = nextIndex,
-		options = audio .. 'force-media-title="' .. dtitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID})
+		options = audio .. 'force-media-title="' .. displayTitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID})
 	mp.commandv("playlist_remove", nextIndex + 1)
 	caught = true
 	title = ""
+	cleanTitle = ""
 	fAudio = ""
 end
 
@@ -275,6 +282,11 @@ local function addOPTS(old, fdrop)
 	return old
 end
 
+local enabled = mp.get_opt("enable_ytdl_preload") ~= "false"
+local expandPlaylist = mp.get_opt("expand_playlist_preload") ~= "false"
+
+local DL
+
 local function download_files(success, result, error)
 	if result.killed_by_us then
 		print("killed")
@@ -284,6 +296,7 @@ local function download_files(success, result, error)
 	if json and json.requested_downloads and json.requested_downloads[1].filename then
 		destination = string.match(json.requested_downloads[1].filename, "(.+)%.[%d%w]+")
 		_, title = utils.split_path(destination)
+		cleanTitle = json.title or title
 		table.insert(filesToDelete, title)
 	end
 	if result.stderr ~= "" and result.stderr:find("ERROR") then
@@ -307,12 +320,60 @@ local function download_files(success, result, error)
 		return
 	end
 
-	if json._type == "playlist" then
-		print("playlist detected. abort preload")
-		return
+	local currentExpandOpt = mp.get_opt("expand_playlist_preload")
+	if currentExpandOpt ~= lastExpandOpt then
+		lastExpandOpt = currentExpandOpt
+		expandPlaylist = currentExpandOpt ~= "false"
 	end
-	if json.protocol == "m3u8_native" and json.is_live == true then
-		print("live m3u8 detected. abort preload")
+
+	if json._type == "playlist" then
+		if not expandPlaylist then
+			print("playlist detected. abort preload")
+			caught = true
+			return
+		end
+
+		if json.entries and #json.entries > 0 then
+			print("playlist detected. expanding " .. #json.entries .. " entries")
+			local base_url = json.webpage_url or nextFile
+			local origin = base_url:match("^(https?://[^/]+)")
+			local insert_pos = nextIndex
+
+			for _, entry in ipairs(json.entries) do
+				local entry_url = entry.webpage_url or entry.url
+				if entry_url then
+					if not entry_url:find("://") and origin then
+						if entry_url:sub(1, 1) == "/" then
+							entry_url = origin .. entry_url
+						else
+							entry_url = base_url:gsub("[^/]+$", "") .. entry_url
+						end
+					end
+
+					local load_opts = ""
+					if entry.title and entry.title ~= "" then
+						local safe_title = entry.title:gsub('"', '\\"')
+						load_opts = 'force-media-title="' .. safe_title .. '"'
+					end
+
+					mp.command_native({
+						name = "loadfile",
+						url = entry_url,
+						flags = "insert-at",
+						index = insert_pos,
+						options = load_opts,
+					})
+					insert_pos = insert_pos + 1
+				end
+			end
+
+			mp.commandv("playlist-remove", insert_pos)
+			caught = true
+			DL()
+		else
+			print("empty playlist detected. abort preload")
+			caught = true
+		end
 		return
 	end
 
@@ -369,19 +430,25 @@ local function download_files(success, result, error)
 	mp.register_event("log-message", listener)
 end
 
-local enabled = true
-local function DL()
-	local enabledOpt = tostring(mp.get_opt("enable_ytdl_preload"))
+local lastEnabledOpt = mp.get_opt("enable_ytdl_preload")
+local enabled = lastEnabledOpt ~= "false"
 
-	if enabled == false then 
-		enabledOpt = "false"
+local lastExpandOpt = mp.get_opt("expand_playlist_preload")
+local expandPlaylist = lastExpandOpt ~= "false"
+
+DL = function()
+	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
+	if currentEnabledOpt ~= lastEnabledOpt then
+		lastEnabledOpt = currentEnabledOpt
+		enabled = currentEnabledOpt ~= "false"
 	end
+
 	local index = tonumber(mp.get_property("playlist-pos"))
 	if tonumber(mp.get_property("playlist-count")) > 1 and index == tonumber(mp.get_property("playlist-count")) - 1 then
 		index = -1
 	end
 
-	if (enabledOpt and enabledOpt=="false") or
+	if not enabled or
 		(tonumber(mp.get_property("playlist-count")) == 1) or
 		(not mp.get_property("playlist/" .. index + 1 .. "/filename"):find("://", 0, false))
 	then
@@ -407,7 +474,6 @@ local function DL()
 			"--no-simulate",
 			"--skip-download",
 			restrictFilenames,
-			"--no-playlist",
 			"--flat-playlist",
 			"--no-part",
 			"-o",
@@ -528,6 +594,11 @@ mp.add_key_binding("Y", "toggle_ytdl_preload", function()
 	-- 	mp.abort_async_command(VideoDownloadHandle)
 	end
 	mp.osd_message("enable_ytdl_preload="..tostring(enabled))
+end)
+
+mp.add_key_binding("Alt+y", "toggle_expand_playlist", function()
+	expandPlaylist = not expandPlaylist
+	mp.osd_message("expand_playlist_preload=" .. tostring(expandPlaylist))
 end)
 
 mp.add_key_binding("Ctrl+f", "toggle_keep_faults", function()
