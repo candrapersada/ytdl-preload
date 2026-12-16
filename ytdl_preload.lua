@@ -216,7 +216,7 @@ waiter = mp.add_periodic_timer(0.25, function ()
 	if utils.file_info(destination .. ".mka") then
 		waits = -1
 	end
-	if waits == -1 or waits == 8 then
+	if waits == -1 or waits == 40 then
 		load_files(title, destination)
 	end
 end, true)
@@ -317,6 +317,7 @@ local function download_files(success, result, error)
 
 	dvID = json.id or ""
 	fVideo = json.format_id
+	fAudio = ""
 	if fVideo:find("+") then
 		fAudio = string.match(fVideo, "%+([^/]+)")
 		fVideo = string.match(fVideo, "([^/+]+)%+")
@@ -456,7 +457,10 @@ if platform_is_windows then
 	restrictFilenames = "--windows-filenames"
 end
 
-mp.register_event("start-file", DL)
+mp.register_event("file-loaded", DL)
+-- mp.register_event("start-file", function()
+--    mp.add_timeout(0.5, DL)
+-- end)
 
 local function deletePreload(file)
 	if file:find("%.NA%s?$") then
