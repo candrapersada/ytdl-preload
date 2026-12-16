@@ -20,7 +20,9 @@ local options = require("mp.options")
 local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
 	format = mp.get_property("ytdl-format"),
-	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false")
+	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
+	exclude_expand = "",
+	exclude_preload = ""
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -289,6 +291,38 @@ local expandPlaylist = lastExpandOpt ~= "false"
 
 local DL
 
+local function is_domain_in_list(url, opt_key)
+	if not url or url == "" then return false end
+	local list = opts[opt_key] or ""
+	local opt_val = mp.get_opt(opt_key) or mp.get_opt(mp.get_script_name() .. "-" .. opt_key)
+	if opt_val and opt_val ~= "" then
+		list = list ~= "" and (list .. "," .. opt_val) or opt_val
+	end
+	for domain in list:gmatch("[^,%s]+") do
+		local escaped = domain:gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1")
+		if url:find(escaped) then
+			return true
+		end
+	end
+	return false
+end
+
+local function is_expand_excluded(url)
+	if not url or url == "" then return false end
+	local list = opts.exclude_expand or ""
+	local opt_val = mp.get_opt("exclude_expand") or mp.get_opt(mp.get_script_name() .. "-exclude_expand")
+	if opt_val and opt_val ~= "" then
+		list = list ~= "" and (list .. "," .. opt_val) or opt_val
+	end
+	for domain in list:gmatch("[^,%s]+") do
+		local escaped = domain:gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1")
+		if url:find(escaped) then
+			return true
+		end
+	end
+	return false
+end
+
 local function download_files(success, result, error)
 	if result.killed_by_us then
 		print("killed")
@@ -332,8 +366,9 @@ local function download_files(success, result, error)
 	end
 
 	if json._type == "playlist" then
-		if not expandPlaylist then
-			print("playlist detected. abort preload")
+		local check_url = json.webpage_url or nextFile or ""
+		if not expandPlaylist or is_domain_in_list(check_url, "exclude_expand") then
+			print("playlist detected (or excluded domain). abort preload")
 			caught = true
 			return
 		end
@@ -465,6 +500,11 @@ DL = function()
 
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
 	if not enabled or not nextItem or not nextItem:find("://", 1, true) then
+		return
+	end
+
+	if is_domain_in_list(nextItem, "exclude_preload") then
+		print("preload disabled for excluded domain: " .. nextItem)
 		return
 	end
 
