@@ -22,7 +22,8 @@ local opts = {
 	format = mp.get_property("ytdl-format"),
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
 	exclude_expand = "",
-	exclude_preload = ""
+	exclude_preload = "",
+	url_pattern = "^https?://,^https?://"
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -499,10 +500,19 @@ DL = function()
 	end
 
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
-	if not enabled or not nextItem or not nextItem:match("^https?://") then
+	local is_supported = false
+	if nextItem then
+		for pat in opts.url_patterns:gmatch("[^,]+") do
+			if nextItem:match(pat) then
+				is_supported = true
+				break
+			end
+		end
+	end
+	if not enabled or not is_supported then
 		return
 	end
-
+	
 	local cleanPath = nextItem:match("^([^?#]+)")
 	if cleanPath then
 		cleanPath = cleanPath:lower()
