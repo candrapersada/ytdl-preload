@@ -22,8 +22,7 @@ local opts = {
 	format = mp.get_property("ytdl-format"),
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
 	exclude_expand = "",
-	exclude_preload = "",
-	url_patterns = "^https?://"
+	exclude_preload = ""
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -334,7 +333,7 @@ local function download_files(success, result, error)
 
 	if result.stderr ~= "" and result.stderr:find("ERROR") then
 		print((result.stderr:gsub("%s+$", "")))
-		if result.stderr:lower():find("unsupported url") then
+		if result.stderr:find("Unsupported url scheme") then
 			caught = true
 			return
 		end
@@ -500,25 +499,8 @@ DL = function()
 	end
 
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
-	local is_supported = false
-	if nextItem then
-		for pat in opts.url_patterns:gmatch("[^,]+") do
-			if nextItem:match(pat) then
-				is_supported = true
-				break
-			end
-		end
-	end
-	if not enabled or not is_supported then
+	if not enabled or not nextItem or not nextItem:find("://", 1, true) then
 		return
-	end
-	
-	local cleanPath = nextItem:match("^([^?#]+)")
-	if cleanPath then
-		cleanPath = cleanPath:lower()
-		if cleanPath:match("%.zip$") or cleanPath:match("%.rar$") or cleanPath:match("%.7z$") or cleanPath:match("%.cb[zr]$") then
-			return
-		end
 	end
 
 	if is_domain_in_list(nextItem, "exclude_preload") then
