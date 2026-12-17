@@ -1,659 +1,514 @@
-----------------------
--- #example ytdl_preload.conf
--- # make sure lines do not have trailing whitespace
--- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
--- # at least on Windows, do not escape '\' in temp, just us a single one for each divider
+@ECHO OFF
+SET GITHUB_TOKEN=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
+for /f "tokens=4-5 delims=. " %%i in ('ver') do set VERSION=%%i.%%j
+for /f "tokens=2 delims=[]" %%i in ('ver') do (
+    for /f "tokens=2,3 delims=. " %%a in ("%%i") do (
+        set "os_ver=%%a.%%b"
+        set "os_build=%%c"
+    )
+)
 
--- temp=C:\tmp\ytdl
--- keep_faults=no
--- ytdl_opt1=-N 5
--- ytdl_opt2=--sub-langs en.*
--- ytdl_opt#=etc
-----------------------
-local pathSep = package.config:sub(1, 1)
-local platform_is_windows = (pathSep == "\\")
-local nextIndex
-local caught = true
-local ytdl = ""
-local utils = require("mp.utils")
-local options = require("mp.options")
-local opts = {
-	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
-	format = mp.get_property("ytdl-format"),
-	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
-	exclude_expand = "",
-	exclude_preload = "",
-	url_patterns = "^https?://,^ftps?://"
-}
-local toggleFaults = ""
-for i = 1, 99 do
-	opts["ytdl_opt"..i] = ""
-end
-if opts.temp == nil or opts.temp == "" then
-	opts.temp = platform_is_windows and "C:\\temp\\ytdl" or "/tmp/ytdl"
-else
-	opts.temp = opts.temp..pathSep.."ytdl"
-end
+SET PATHBIN=%USERPROFILE%\.ei
+IF "%VERSION%" == "6.1" IF EXIST "%PROGRAMFILES%\VxKex\KexCfg.exe" (
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\deno.exe" /ENABLE:1
 
-options.read_options(opts, mp.get_script_name())
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%CMDER_ROOT%\bin\dra.exe" /ENABLE:1
 
-local additionalOpts = {}
-for k, v in pairs(opts) do
-	if k:find("ytdl_opt%d+") and v ~= "" then
-		additionalOpts[k] = v
-	end
-end
-local cachePath = mp.command_native({"expand-path", opts.temp})
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%CMDER_ROOT%\opt\mpvbeta\mpv.exe" /ENABLE:1
 
-local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
-local chapter_list = {}
-local json = {}
-local filesToDelete = {}
-local AudioDownloadHandle = {}
-local VideoDownloadHandle = {}
-local JsonDownloadHandle = {}
-local skipInitial = false
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\ei.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\aria2c.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\ffmpeg.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\ffplay.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\ffprobe.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\crud-path.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%PATHBIN%\rclone.exe" /ENABLE:1
+"%PROGRAMFILES%\VxKex\KexCfg.exe" /EXE:"%USERPROFILE%\mpv\mpv.exe" /ENABLE:1
+) ELSE (
+EXIT
+)
 
---from ytdl_hook
-local function time_to_secs(time_string)
-	local ret
-	local a, b, c = time_string:match("(%d+):(%d%d?):(%d%d)")
-	if a ~= nil then
-		ret = (a * 3600 + b * 60 + c)
-	else
-		a, b = time_string:match("(%d%d?):(%d%d)")
-		if a ~= nil then
-			ret = (a * 60 + b)
-		end
-	end
-	return ret
-end
+IF NOT EXIST "%CMDER_ROOT%" SET CMDER_ROOT=%USERPROFILE%\Cmder
+REM SET CMDER_ROOT=%USERPROFILE%\Cmder
+REM IF NOT EXIST "%CMDER_ROOT%\bin" SETX CMDER_ROOT "%CMDER_ROOT%"&& SETX ConEmuDir "%CMDER_ROOT%\vendor\conemu-maximus5"
+IF NOT EXIST "%CMDER_ROOT%\bin" SETX CMDER_ROOT "%CMDER_ROOT%"
 
-local function extract_chapters(data, video_length)
-	local ret = {}
-	for line in data:gmatch("[^\r\n]+") do
-		local time = time_to_secs(line)
-		if time and (time < video_length) then
-			table.insert(ret, { time = time, title = line })
-		end
-	end
-	table.sort(ret, function(a, b)
-		return a.time < b.time
-	end)
-	return ret
-end
+SET YTDLPCONFIG=%USERPROFILE%\.yt-dlp&& IF EXIST "%APPDATA%\yt-dlp" rmdir /s /q "%APPDATA%\yt-dlp"
+REM SET YTDLPCONFIG=%APPDATA%\yt-dlp&& IF EXIST "%USERPROFILE%\.yt-dlp" rmdir /s /q "%USERPROFILE%\.yt-dlp"
 
-local function chapters()
-	if not json then return end
-	if json.chapters then
-		for i = 1, #json.chapters do
-			local chapter = json.chapters[i]
-			local title = chapter.title or ""
-			if title == "" then
-				title = string.format("Chapter %02d", i)
-			end
-			table.insert(chapter_list, { time = chapter.start_time, title = title })
-		end
-	elseif json.description ~= nil and json.duration ~= nil then
-		chapter_list = extract_chapters(json.description, json.duration)
-	end
-end
+for /f "delims=" %%F in ('where scoop 2^>nul') do if exist "%%~dpFcmder.exe" if exist "%USERPROFILE%\Cmder" rmdir /s /q "%USERPROFILE%\Cmder"
+for /f "delims=" %%F in ('where scoop 2^>nul') do if exist "%%~dpFcmder.exe" GOTO SCOOPCMDER
+IF NOT EXIST "%CMDER_ROOT%" goto nextcmder
+echo:      Do you want to sure to Remove CMDER_ROOT and Path?
+echo:      [Y] Yes  [N] No
+choice /n /t 30 /d n
+IF %ERRORLEVEL% EQU 2 (goto :next)
+IF %ERRORLEVEL% EQU 1 call crud-path remove "%CMDER_ROOT%" && REG delete "HKCU\Environment" /F /V "CMDER_ROOT" && REG delete "HKCU\Environment" /F /V "ConEmuDir"
+rmdir /s /q "%CMDER_ROOT%"
+rmdir /s /q "%YTDLPCONFIG%"
+exit
+:next
+echo:      Do you want to sure to Update Cmder?
+echo:      [Y] Yes  [N] No
+choice /n /t 10 /d n
+IF %ERRORLEVEL% EQU 2 (GOTO :SCOOPCMDER)
+IF %ERRORLEVEL% EQU 1 rmdir /s /q "%CMDER_ROOT%\vendor"
+:SCOOPCMDER
+:nextcmder
+IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta" SET copysync=copy&& (GOTO :SCOOPCMDER)
+echo:      Do you want to sure to Backup to zip and update sync?
+echo:      [Y] Yes  [N] No
+choice /n /t 30 /d y
+IF %ERRORLEVEL% EQU 2 SET copysync=copy --max-age 2000d&& (GOTO :SCOOPCMDER)
+IF %ERRORLEVEL% EQU 1 SET copysync=sync&& SET RcloneBackup=1
+echo:      Do you want to sure to autoshutdown
+echo:      [Y] Yes  [N] No
+choice /n /t 30 /d n
+IF %ERRORLEVEL% EQU 2 (GOTO :SCOOPCMDER)
+IF %ERRORLEVEL% EQU 1 SET shutdownpc=shutdown /s /f /t 0
+ECHO %shutdownpc%
+CALL shutdown /s /f /t 36000
+:SCOOPCMDER
+IF NOT DEFINED shutdownpc IF DEFINED RcloneBackup IF EXIST "%CMDER_ROOT%\bin" del /q "%CMDER_ROOT%\bin\*.exe" "%CMDER_ROOT%\bin\*.old" "%CMDER_ROOT%\bin\*.json" "%CMDER_ROOT%\bin\*.shim" 2>nul
+where uv >nul 2>&1|| IF NOT DEFINED shutdownpc choice /c yn /t 30 /d n /m "Do you want to sure to install uv?"
+IF %ERRORLEVEL% EQU 2 echo No
+IF %ERRORLEVEL% EQU 1 IF NOT DEFINED shutdownpc echo Yes&& SET UV_NO_CACHE=1
+IF DEFINED UV_NO_CACHE ECHO uv
+IF EXIST "%CMDER_ROOT%\opt\mpvbeta\portable_config" ECHO rclone %copysync% && timeout /t 5 /nobreak
 
-local o = {
-	exclude = "",
-	try_ytdl_first = false,
-	use_manifests = false,
-	all_formats = false,
-	force_all_formats = true,
-	ytdl_path = "",
-}
-local paths_to_search = { "yt-dlp", "yt-dlp_x86" }
+for /f "delims=" %%F in ('where dra 2^>nul') do set drawin=%%F
 
-options.read_options(o, "ytdl_hook")
+"%PATHBIN%\ei.exe" upgrade 2>nul || IF NOT EXIST "%PATHBIN%\ei.exe" powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/easy-install/easy-install/main/install.ps1 | iex"
+where ei >nul 2>&1|| SET "PATH=%PATH%;%PATHBIN%"
 
-local separator = platform_is_windows and ";" or ":"
-if o.ytdl_path:match("[^" .. separator .. "]") then
-	paths_to_search = {}
-	for path in o.ytdl_path:gmatch("[^" .. separator .. "]+") do
-		table.insert(paths_to_search, path)
-	end
-end
+IF NOT EXIST "%CMDER_ROOT%\vendor" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%" https://github.com/cmderdev/cmder/releases/latest/download/cmder_mini.zip
+IF NOT EXIST "%CMDER_ROOT%\vendor" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%" https://github.com/cmderdev/cmder/releases/latest/download/cmder_nogit.zip
+IF NOT EXIST "%CMDER_ROOT%\vendor" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%" https://github.com/cmderdev/cmder/releases/latest/download/cmder_conemu_nogit.zip
+IF NOT EXIST "%CMDER_ROOT%\vendor" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%" https://github.com/cmderdev/cmder/releases/latest/download/cmder_full.7z
 
-local function exec(args)
-	local ret = mp.command_native({
-		name = "subprocess",
-		args = args,
-		capture_stdout = true,
-		capture_stderr = true,
-		playback_only = false
-	})
-	return ret.status, ret.stdout, ret, ret.killed_by_us
-end
+where ventoy2disk VentoyVlnk >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt\Ventoy" rmdir /s /q "%CMDER_ROOT%\opt\Ventoy"
+where ventoy2disk VentoyVlnk >nul 2>&1|| "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\Ventoy" ventoy/Ventoy
 
-local function findYTDLP()
-	local msg = require("mp.msg")
-	local hookPath = mp.get_property_native("user-data/mpv/ytdl/path")
-	if hookPath then
-		ytdl = hookPath
-		msg.verbose("Found youtube-dl at user-data/mpv/ytdl/path: " .. ytdl)
-		return
-	end
-	for _, path in pairs(paths_to_search) do
-		local exesuf = platform_is_windows and not path:lower():match("%.exe$") and ".exe" or ""
-		local ytdl_cmd = mp.find_config_file(path .. exesuf)
-		if ytdl_cmd then
-			msg.verbose("Found youtube-dl at: " .. ytdl_cmd)
-			ytdl = ytdl_cmd
-			break
-		else
-			msg.verbose("No youtube-dl found with path " .. path .. exesuf .. " in config directories")
-			local command = {path, "--version"}
-			local _, _, result, _ = exec(command)
-			if result.error_string == "init" then
-				msg.verbose("youtube-dl with path " .. path .. exesuf .. " not found in PATH or not enough permissions")
-			else
-				msg.verbose("Found youtube-dl with path " .. path .. exesuf .. " in PATH")
-				ytdl = path
-				break
-			end
-		end
-	end
-end
---end ytdl_hook
+REM "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\bin\bin" "https://github.com/ip7z/7zip" --name 7z2600-extra.7z
 
-local title = ""
-local cleanTitle = ""
-local destination = ""
-local fVideo = ""
-local fAudio = ""
-local dvID = ""
-local waits = 0
-local waiter
-local nextFile = ""
+REM "%PATHBIN%\ei" --retry 5 config dir "%CMDER_ROOT%\bin"
 
-local function replace_playlist_entry(idx, url, load_opts)
-	local count = tonumber(mp.get_property("playlist-count")) or 0
-	if idx < 0 or idx >= count then
-		return
-	end
-	mp.command_native({
-		name = "loadfile",
-		url = url,
-		flags = "insert-at",
-		index = idx,
-		options = load_opts or ""
-	})
-	mp.commandv("playlist-remove", idx + 1)
-end
+REM for /f "delims=" %%F in ('where wt 2^>nul^| sort /r 2^>nul') do IF EXIST "%%F" for /f "delims=" %%F in ('where Cmder 2^>nul^| sort /r 2^>nul') do IF EXIST "%%F" crud-path remove "%CMDER_ROOT%"
 
-local function load_files(dtitle, fdestination)
-	local audio = ""
-	if waits == -1 then
-		audio = 'audio-file="' .. fdestination .. '.mka",'
-	elseif waits >= 40 then
-		print("---could not find mka after wait, audio may be missing---")
-	end
-	waiter:kill()
-	waits = 0
-	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
-	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", ""):gsub('"', '\\"')
-	if displayTitle == "" then
-		displayTitle = rawTitle:gsub('"', '\\"')
-	end
-	local opts_str = audio .. 'force-media-title="' .. displayTitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID
-	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
-	caught = true
-	title = ""
-	cleanTitle = ""
-	fAudio = ""
-end
+where wt cmder.shim >nul 2>&1
+IF %ERRORLEVEL% equ 0 (
+where cmder >nul 2>&1&& crud-path remove "%CMDER_ROOT%" >nul
+) ELSE (
+where cmder >nul 2>&1|| (
+IF "%VERSION%" == "6.1" (
+SETX Path "%CMDER_ROOT%"
+) ELSE (
+crud-path add "%CMDER_ROOT%"
+)
+)
+)
 
-local function errorHandler(event)
-	if event.prefix == mp.get_script_name() then
-		if string.find(event.text, "fragment not found") or string.find(event.text, "Unable to download video") or string.find(event.text, "aria2c exited") or string.find(event.text, "ffmpeg exited") then
-			print("error while downloading, reverting to url")
-			mp.unregister_event(errorHandler)
-			waiter:kill()
-			waits = 0
-			skipInitial = false
-			mp.abort_async_command(AudioDownloadHandle)
-			mp.abort_async_command(VideoDownloadHandle)
-			replace_playlist_entry(nextIndex, nextFile)
-			caught = true
-		end
-	end
-end
+IF EXIST "%drawin%" IF EXIST "%CMDER_ROOT%\bin\dra.exe" del "%CMDER_ROOT%\bin\dra.exe"
+IF NOT EXIST "%drawin%" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\bin" "https://github.com/devmatteini/dra"
+IF EXIST "%CMDER_ROOT%\bin\dra.exe" SET drawin=%CMDER_ROOT%\bin\dra.exe
+REM where anikoto >nul 2>&1|| "%PATHBIN%\ei" --retry 5 --skip-path --alias anikoto --dir "%CMDER_ROOT%\bin" "https://github.com/testingbetaversion/anikoto"
+REM where anikoto >nul 2>&1&& IF EXIST "%CMDER_ROOT%\bin\anikoto.exe" del "%CMDER_ROOT%\bin\anikoto.exe"
+IF NOT EXIST "%CMDER_ROOT%\bin" mkdir "%CMDER_ROOT%\bin"
+"%drawin%" download --automatic --install --output "%CMDER_ROOT%\bin" ayoisaiah/f2
+IF EXIST "%CMDER_ROOT%\opt\AdGuardHome" IF NOT EXIST "%CMDER_ROOT%\opt\AdGuardHome\AdGuardHome.exe" "%drawin%" download --automatic --install --output "%CMDER_ROOT%\opt\AdGuardHome" AdguardTeam/AdGuardHome
 
-waiter = mp.add_periodic_timer(0.25, function()
-	waits = waits + 1
-	if utils.file_info(destination .. ".mka") then
-		waits = -1
-	end
-	if waits == -1 or waits >= 40 then
-		load_files(title, destination)
-	end
-end, true)
+SET RCLONE_CONFIG=%CMDER_ROOT%\opt\rclone\rclone.conf
+IF NOT DEFINED RCLONE_CONFIG IF EXIST "%CMDER_ROOT%\opt\rclone" rmdir /s /q "%CMDER_ROOT%\opt\rclone"
+IF EXIST "%PATHBIN%\rclone.exe" move "%PATHBIN%\rclone.exe" "%CMDER_ROOT%\bin\rclone*.exe">nul 2>&1
+where rclone >nul 2>&1&& IF EXIST "%CMDER_ROOT%\bin\rclone.exe" del "%CMDER_ROOT%\bin\rclone*.exe"
+where rclone.exe >nul 2>&1|| "%CMDER_ROOT%\bin\rclone.exe" selfupdate 2>nul&& move "%CMDER_ROOT%\bin\rclone.exe" "%PATHBIN%\rclone.exe">nul 2>&1|| IF NOT EXIST "%PATHBIN%\rclone.exe" "%drawin%" download --automatic --install --output "%PATHBIN%" rclone/rclone|| IF NOT EXIST "%PATHBIN%\rclone.exe" "%PATHBIN%\ei" --retry 5 "https://downloads.rclone.org/rclone-current-windows-amd64.zip" --dir "%PATHBIN%"&& rclone delete "%PATHBIN%" --include "*.{txt,html,1}"
+IF EXIST "%CMDER_ROOT%\bin\rclone.exe" move "%CMDER_ROOT%\bin\rclone.exe" "%PATHBIN%\rclone.exe">nul 2>&1
 
-local function listener(event)
-	if not caught and event.prefix == mp.get_script_name() and string.find(event.text, "%[download%] Destination: ") and string.find(destination, cachePath, 1, true) then
-		mp.unregister_event(listener)
-		if fAudio == "" then
-			load_files(title, destination)
-		else
-			waiter:resume()
-		end
-		mp.register_event("log-message", errorHandler)
-	end
-end
+REM for /f "delims=" %%F in ('where rclone 2^>nul') do ECHO "%%~dpf2.exe"
 
---from ytdl_hook
-mp.add_hook("on_preloaded", 10, function()
-	local path = mp.get_property("path") or ""
-	if string.find(path, cachePath, 1, true) then
-		chapters()
-		if next(chapter_list) ~= nil then
-			mp.set_property_native("chapter-list", chapter_list)
-			mp.set_property_native("user-data/stucker/chapters", chapter_list)
-			chapter_list = {}
-			json = {}
-		end
-	end
-end)
---end ytdl_hook
+REM for /f "delims=" %%F in ('where rclone 2^>nul') do IF EXIST "%%~dpFf2.exe" ECHO "%%~dpf2.exe"
 
-local function addOPTS(old, fdrop)
-	for i = 1, 99 do
-		local opt = mp.get_opt(mp.get_script_name() .. "-ytdl_opt" .. i)
-		if opt ~= nil then
-			additionalOpts["ytdl_opt" .. i] = opt
-		end
-	end
-	for i = 1, 99 do
-		local v = additionalOpts["ytdl_opt" .. i]
-		if v and v ~= "" then
-			local key, val = v:match("^(%S+)%s+(.+)$")
-			if key and val then
-				if not fdrop or (key ~= "-f" and key ~= "--format") then
-					table.insert(old, key)
-					val = val:gsub('^"(.*)"$', '%1')
-					table.insert(old, val)
-				end
-			else
-				if not fdrop or (not v:match("^%-f=") and not v:match("^%-%-format=")) then
-					table.insert(old, v)
-				end
-			end
-		end
-	end
-	return old
-end
+rem SET RCLONE_DRIVE_USE_TRASH=FALSE
+SET remote=MEGADrive
+SET remote2=mydrive
 
-local lastEnabledOpt = mp.get_opt("enable_ytdl_preload")
-local enabled = lastEnabledOpt ~= "false"
+REM SET RCLONE_CONFIG_MEGADRIVE_TYPE=mega&& SET RCLONE_CONFIG_MEGADRIVE_USER=candrapersada@gmail.com&& SET RCLONE_CONFIG_MYDRIVE_TYPE=webdav&& SET RCLONE_CONFIG_MYDRIVE_USER=candra&& SET RCLONE_CONFIG_MYDRIVE_URL=https://webdav.mydrive.ch&& SET RCLONE_CONFIG_PDRIVE_TYPE=protondrive&& SET RCLONE_CONFIG_PDRIVE_USERNAME=candrapersada@gmail.com
+REM call rclone about MEGADrive: >nul 2>&1|| rclone config update MEGADrive pass 6by0wq2s
+REM call rclone about Pdrive: >nul 2>&1|| rclone config update Pdrive pass 6by0wq2s
+REM call rclone about mydrive: >nul 2>&1|| rclone config update mydrive pass candra
 
-local lastExpandOpt = mp.get_opt("expand_playlist_preload")
-local expandPlaylist = lastExpandOpt ~= "false"
+call "%PATHBIN%\ei" https://github.com/ahaoboy/crud-path >nul 2>&1|| GOTO BACKRCLONEHOME
+call rclone about MEGADrive: >nul 2>&1|| rclone config create MEGADrive mega user candrapersada@gmail.com pass 6by0wq2s
+call rclone about Pdrive: >nul 2>&1|| rclone config create Pdrive protondrive username candrapersada@gmail.com password 6by0wq2s
+call rclone about mydrive: >nul 2>&1|| rclone config create mydrive webdav user candra pass candra url https://webdav.mydrive.ch
 
-local DL
+call rclone about Gdrive: >nul 2>&1&& SET GDRIVE= "Anime Gdrive=Gdrive:Anime"|| call rclone config create Gdrive drive config_is_local=false
+REM call rclone about Gdrive: >nul 2>&1&& SET GDRIVE= "Anime Gdrive=Gdrive:Anime"
+:BACKRCLONEHOME
+call rclone about mydrive: >nul 2>&1|| EXIT
+REM IF NOT DEFINED shutdownpc IF EXIST "%CMDER_ROOT%\config\profile.d\CMDERRCLONE.bat" CALL "%CMDER_ROOT%\config\profile.d\CMDERRCLONE.bat"
+IF EXIST "%CMDER_ROOT%" (
+IF DEFINED RCLONE_CONFIG ECHO SET RCLONE_CONFIG=%RCLONE_CONFIG%
+REM ECHO SET RCLONE_CONFIG_GDRIVE_TYPE=drive
+REM ECHO SET RCLONE_CONFIG_Multcloud_TYPE=combine& ECHO SET RCLONE_CONFIG_MULTCLOUD_UPSTREAMS="Anime MEGADrive=MEGADrive:Rclone/Anime" "Rclone MEGADrive=MEGADrive:Rclone" Anime-m3u=mydrive:Rclone/Anime "Anime Proton Drive=Pdrive:Rclone/Anime"%GDRIVE%
+ECHO SET RCLONE_CONFIG_Multcloud_TYPE=combine& ECHO SET RCLONE_CONFIG_MULTCLOUD_UPSTREAMS="Anime MEGADrive=MEGADrive:Rclone/Anime" "Rclone MEGADrive=MEGADrive:Rclone" Anime-m3u=mydrive:Rclone/Anime/Anime-m3u ANIMEIN-m3u=mydrive:Rclone/Anime/ANIMEIN-m3u "Anime Proton Drive=Pdrive:Rclone/Anime"%GDRIVE%
+ECHO SET RCLONE_CONFIG_Multcloudnomega_TYPE=combine& ECHO SET RCLONE_CONFIG_MULTCLOUDNOMEGA_UPSTREAMS=Anime-m3u=mydrive:Rclone/Anime/Anime-m3u ANIMEIN-m3u=mydrive:Rclone/Anime/ANIMEIN-m3u "Anime Proton Drive=Pdrive:Rclone/Anime"%GDRIVE%
 
-local function is_domain_in_list(url, opt_key)
-	if not url or url == "" then return false end
-	local list = opts[opt_key] or ""
-	local opt_val = mp.get_opt(opt_key) or mp.get_opt(mp.get_script_name() .. "-" .. opt_key)
-	if opt_val and opt_val ~= "" then
-		list = list ~= "" and (list .. "," .. opt_val) or opt_val
-	end
-	for domain in list:gmatch("[^,%s]+") do
-		local escaped = domain:gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1")
-		if url:find(escaped) then
-			return true
-		end
-	end
-	return false
-end
+REM ECHO IF EXIST "%PROGRAMFILES(X86)%\WinFsp" IF NOT EXIST "M:\" start "" /Min cmd /c call rclone mount Multcloud: M: --network-mode --volname Multcloud --links --no-console --vfs-cache-mode full --vfs-cache-min-free-space 500M --log-file "%TMP%\DriveMapperLog.txt"^^^|^^^| IF NOT EXIST "M:\" call rclone mount Multcloudnomega: M: --network-mode --volname Multcloudnomega --links --no-console --vfs-cache-mode full --vfs-cache-min-free-space 500M --log-file "%TMP%\DriveMapperLog.txt"^^^|^^^| IF NOT EXIST "M:\" net use M: "https://webdav.mydrive.ch/Rclone/Anime" /user:candra candra
+ECHO IF EXIST "%PROGRAMFILES(X86)%\WinFsp" IF NOT EXIST "M:\" start "" /Min cmd /c call rclone mount Multcloud: M: --network-mode --volname Multcloud --links --no-console --vfs-cache-mode full --vfs-cache-min-free-space 500M --log-file "%TMP%\DriveMapperLog.txt"^^^|^^^| IF NOT EXIST "M:\" call rclone mount Multcloudnomega: M: --network-mode --volname Multcloudnomega --links --no-console --vfs-cache-mode full --vfs-cache-min-free-space 500M --log-file "%TMP%\DriveMapperLog.txt"
+REM ECHO IF NOT EXIST "%PROGRAMFILES(X86)%\WinFsp" IF NOT EXIST "M:\" start "" /Min cmd /c net use M: "https://webdav.mydrive.ch/Rclone/Anime" /user:candra candra
+) > "%CMDER_ROOT%\config\profile.d\CMDERRCLONE.bat"
+REM IF NOT DEFINED shutdownpc IF NOT DEFINED RCLONE_CONFIG_Multcloud_TYPE GOTO BACKRCLONEHOME
 
-local function download_files(success, result, error)
-	if result.killed_by_us then
-		print("killed")
-		return
-	end
+rclone lsd %remote%:Rclone 2>nul || SET remote=mydrive&& SET remote2=MEGADrive
+rclone about %remote%:Rclone
+echo %remote%:Rclone %remote2%:Rclone
+timeout /t 30 /nobreak
 
-	json = utils.parse_json(result.stdout or "")
+REM IF DEFINED RcloneBackup IF NOT DEFINED shutdownpc rclone --progress bisync MEGADrive:Rclone --exclude "RcloneBrowser/**" --exclude "RetroArch/**" --exclude "*.{mkv,mp3,mp4,rar,reg,srt,xbel,xbel.lock,vtt,zip}" mydrive:Rclone --force --conflict-resolve path2 --conflict-loser delete --backup-dir1 MEGADrive:"Rclone Backup" 2>nul || rclone --progress bisync -v MEGADrive:Rclone --exclude "RcloneBrowser/**" --exclude "RetroArch/**" --exclude "*.{mkv,mp3,mp4,rar,reg,srt,xbel,xbel.lock,vtt,zip}" mydrive:Rclone --resync-mode path2 2>nul
 
-	if result.stderr ~= "" and result.stderr:find("ERROR") then
-		print((result.stderr:gsub("%s+$", "")))
-		if result.stderr:lower():find("unsupported url") then
-			caught = true
-			return
-		end
-		local keep = opts.keep_faults
-		if toggleFaults ~= "" then
-			keep = toggleFaults
-		elseif mp.get_opt("ytdl_preload_keep_faults") ~= nil then
-			keep = tostring(mp.get_opt("ytdl_preload_keep_faults"))
-		end
-		if keep == "false" then
-			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
-			mp.commandv("playlist-remove", nextIndex)
-		else
-			print("keeping faulty video (entry number: " .. (nextIndex + 1) .. ") as URL")
-		end
-		caught = true
-		return
-	end
+REM SET rcloneinclude=--include "AdGuardHome.yaml" --include "clink.cmd" --include "**clink_portable/**" --include "aria2*.conf" --include "yt-dlp.conf" --include "cookies.txt" --include "recent.json" --include "/bin/*.bat" --include "**portable_config/*.conf" --include "**portable_config/*.bat" --include "**portable_config/settings.xml"
 
-	if not json then
-		print("failed to parse yt-dlp json output")
-		caught = true
-		return
-	end
+REM SET rcloneinclude=--include "AdGuardHome.yaml" --include "clink.cmd" --include "**clink_portable/**" --include "aria2*.conf" --include "yt-dlp.conf" --include "recent.json" --include "/bin/*.bat" --include "**portable_config/*.conf" --include "**portable_config/*.bat" --include "**portable_config/settings.xml"
 
-	local currentExpandOpt = mp.get_opt("expand_playlist_preload")
-	if currentExpandOpt ~= lastExpandOpt then
-		lastExpandOpt = currentExpandOpt
-		expandPlaylist = currentExpandOpt ~= "false"
-	end
+SET rcloneinclude=--include "AdGuardHome.yaml" --include "clink.cmd" --include "**clink_portable/**" --include "aria2*.conf" --include "yt-dlp.conf" --include "**mpvbeta/portable_config/recent.json" --include "/bin/*.bat" --include "**mpvbeta/portable_config/input.conf" --include "**mpvbeta/portable_config/mpv.conf" --include "**mpvbeta/portable_config/*.bat"
 
-	if json._type == "playlist" then
-		local check_url = json.webpage_url or nextFile or ""
-		if not expandPlaylist or is_domain_in_list(check_url, "exclude_expand") then
-			print("playlist detected (or excluded domain). abort preload")
-			caught = true
-			return
-		end
+IF DEFINED RcloneBackup IF NOT DEFINED shutdownpc IF EXIST "%CMDER_ROOT%" rclone sync --update --progress %remote%:Rclone/Cmder %rcloneinclude% "%CMDER_ROOT%"
+IF EXIST "%CMDER_ROOT%\opt\mpvbeta" rclone %copysync% -v --update --progress "%CMDER_ROOT%" %rcloneinclude% %remote%:Rclone/Cmder --backup-dir "%remote%:Rclone/Cmder Backup" --dry-run&& timeout /t 10 /nobreak&& rclone %copysync% -v --update --progress "%CMDER_ROOT%" %rcloneinclude% %remote%:Rclone/Cmder&& timeout /t 5 /nobreak
+IF NOT DEFINED RcloneBackup IF EXIST "%CMDER_ROOT%" rclone sync --update --progress %remote%:Rclone/Cmder %rcloneinclude% "%CMDER_ROOT%"
 
-		if json.entries and #json.entries > 0 then
-			print("playlist detected. expanding " .. #json.entries .. " entries")
-			local base_url = json.webpage_url or nextFile
-			local origin = base_url:match("^(https?://[^/]+)")
-			local insert_pos = nextIndex
+IF NOT DEFINED UV_TOOL_BIN_DIR SET UV_TOOL_BIN_DIR=%USERPROFILE%\.local\bin
+IF EXIST "%UV_TOOL_BIN_DIR%\uv.exe" "%UV_TOOL_BIN_DIR%\uv.exe" self update --no-cache
+IF DEFINED UV_NO_CACHE IF NOT EXIST "%UV_TOOL_BIN_DIR%\uv.exe" start "" /Min powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"&& timeout /t 70 /nobreak&& SET UVPYTHON=%UV_TOOL_BIN_DIR%\uv.exe&& SET "PATH=%PATH%;%UV_TOOL_BIN_DIR%"
 
-			for _, entry in ipairs(json.entries) do
-				local entry_url = entry.webpage_url or entry.url
-				if entry_url then
-					if not entry_url:find("://") and origin then
-						if entry_url:sub(1, 1) == "/" then
-							entry_url = origin .. entry_url
-						else
-							entry_url = base_url:gsub("[^/]+$", "") .. entry_url
-						end
-					end
+for /f "delims=" %%F in ('where uv 2^>nul') do SET UVPYTHON=%%F
 
-					local load_opts = ""
-					if entry.title and entry.title ~= "" then
-						local safe_title = entry.title:gsub('"', '\\"')
-						load_opts = 'force-media-title="' .. safe_title .. '"'
-					end
+REM IF EXIST "%UV_TOOL_BIN_DIR%\yt-dlp.exe" IF NOT EXIST "%LOCALAPPDATA%\Python" "%UVPYTHON%" python upgrade --no-cache
+IF EXIST "%UV_TOOL_BIN_DIR%\yt-dlp.exe" "%UVPYTHON%" python upgrade --no-cache
+IF NOT EXIST "%ProgramFiles%\UniGetUI\UniGetUI.exe" IF NOT EXIST "%LOCALAPPDATA%\Programs\UniGetUI\UniGetUI.exe" IF EXIST "%UV_TOOL_BIN_DIR%\yt-dlp.exe" IF EXIST "%UVPYTHON%" "%UVPYTHON%" tool update --all --no-cache&& start "" /b cmd /c call "%UVPYTHON%" cache clean --force
+EXIST "%UVPYTHON%" start "" /b cmd /c call "%UVPYTHON%" cache clean --force
 
-					mp.command_native({
-						name = "loadfile",
-						url = entry_url,
-						flags = "insert-at",
-						index = insert_pos,
-						options = load_opts
-					})
-					insert_pos = insert_pos + 1
-				end
-			end
+SET UV_HTTP_TIMEOUT=600
+IF EXIST "%PATHBIN%\aria2c.*" move "%PATHBIN%\aria2c.*" "%PATHBIN%\aria2cc.*" >nul 2>&1
+where vcruntime140.dll >nul 2>&1&& where aria2c aria2-next >nul 2>&1|| IF NOT EXIST "%UV_TOOL_BIN_DIR%\aria2-next.exe" IF EXIST "%UVPYTHON%" "%UVPYTHON%" tool install aria2-next
+where vcruntime140.dll >nul 2>&1&& where aria2c >nul 2>&1|| where aria2-next >nul 2>&1&& "%drawin%" download --select shim-x64.zip --install --output "%PATHBIN%\aria2c.exe" ScoopInstaller/Shim 2>nul && for /f %%F in ('where aria2-next 2^>nul ^| sort /r 2^>nul') do echo path = "%%F"> "%PATHBIN%\aria2c.shim"
 
-			mp.commandv("playlist-remove", insert_pos)
-			caught = true
-			DL()
-		else
-			print("empty playlist detected. abort preload")
-			caught = true
-		end
-		return
-	end
+where aria2c aria2-next >nul 2>&1|| IF "%VERSION%" == "6.1" "%drawin%" download --automatic --install --output "%PATHBIN%" aria2/aria2
+where aria2c aria2-next >nul 2>&1|| "%PATHBIN%\ei" --retry 5 --dir "%PATHBIN%" AnInsomniacy/aria2-next --alias aria2c
 
-	local req_dl = json.requested_downloads and json.requested_downloads[1]
-	if not req_dl or not req_dl.filename or not req_dl.infojson_filename then
-		print("missing download metadata from yt-dlp")
-		caught = true
-		return
-	end
+where aria2c >nul 2>&1|| IF EXIST "%PATHBIN%\aria2cc.*" move "%PATHBIN%\aria2cc.*" "%PATHBIN%\aria2c.*" >nul 2>&1
+IF EXIST "%PATHBIN%\aria2cc.*" del "%PATHBIN%\aria2cc.*" >nul 2>&1
 
-	destination = string.match(req_dl.filename, "(.+)%.[%d%w]+") or req_dl.filename
-	_, title = utils.split_path(destination)
-	cleanTitle = json.title or title
-	table.insert(filesToDelete, title)
+REM "%CMDER_ROOT%\opt\uBlockDNS\ublockdns.exe" upgrade|| IF NOT EXIST "%CMDER_ROOT%\opt\uBlockDNS\ublockdns.exe" aria2c --allow-overwrite https://github.com/ugzv/ublockdnsclient/releases/latest/download/ublockdns-windows-amd64.exe --dir="%CMDER_ROOT%\opt\uBlockDNS" -o ublockdns.exe
+REM IF %os_ver% lss 22000 "%PATHBIN%\ei" --skip-path --dir "%CMDER_ROOT%\bin" https://github.com/ugzv/ublockdnsclient/releases/latest/download/ublockdns-windows-amd64.exe --alias ublockdns
+IF NOT %os_build% LSS 22000 IF EXIST "%CMDER_ROOT%\opt\gsudo" rmdir /s /q "%CMDER_ROOT%\opt\gsudo"
+IF %os_build% LSS 22000 "%PATHBIN%\ei" --skip-path --dir "%CMDER_ROOT%\opt\gsudo" https://github.com/gerardog/gsudo/releases/latest/download/gsudo.portable.zip
 
-	dvID = json.id or ""
-	fVideo = json.format_id or ""
-	fAudio = ""
+where uv >nul 2>&1&& IF EXIST "%PATHBIN%\deno.exe" del "%PATHBIN%\deno*.exe" 
+where deno >nul 2>&1&& IF NOT EXIST "%UV_TOOL_BIN_DIR%\yt-dlp.exe" IF EXIST "%UVPYTHON%" "%UVPYTHON%" tool install --with https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip "yt-dlp[default,curl-cffi]" --no-cache --force|| "%UVPYTHON%" tool install --with https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip "yt-dlp[default,curl-cffi]" --no-cache --force&& SET "PATH=%PATH%;%UV_TOOL_BIN_DIR%"&& timeout /t 10 /nobreak
+where deno >nul 2>&1|| IF NOT EXIST "%UV_TOOL_BIN_DIR%\deno.exe" IF EXIST "%UVPYTHON%" "%UVPYTHON%" tool install --with https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip --with-executables-from deno "yt-dlp[default,curl-cffi]" --no-cache --force|| "%UVPYTHON%" tool install --with https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip --with-executables-from deno "yt-dlp[default,curl-cffi]" --no-cache --force&& SET "PATH=%PATH%;%UV_TOOL_BIN_DIR%"&& timeout /t 10 /nobreak
 
-	if fVideo == "" then
-		print("no format_id returned by yt-dlp")
-		caught = true
-		return
-	end
+SET MPVBIN=%USERPROFILE%\mpv
 
-	if fVideo:find("+", 1, true) then
-		fAudio = string.match(fVideo, "%+([^/]+)") or ""
-		fVideo = string.match(fVideo, "([^/+]+)%+") or fVideo
-		local args = {
-			ytdl,
-			"--no-continue",
-			"-q",
-			"-f", fAudio,
-			restrictFilenames,
-			"--no-playlist",
-			"--no-part",
-			"-o", cachePath .. pathSep .. title .. ".mka",
-			"--load-info-json", req_dl.infojson_filename
-		}
-		args = addOPTS(args, true)
-		AudioDownloadHandle = mp.command_native_async({
-			name = "subprocess",
-			args = args,
-			playback_only = false
-		}, function() end)
-	end
+REM IF EXIST "%MPVBIN%\mpv-register.bat" move "%MPVBIN%\mpv-register.bat" "%MPVBIN%\mpv-register.cmd" >nul 2>&1
 
-	local args = {
-		ytdl,
-		"--fixup", "never",
-		"--no-continue",
-		"-f", fVideo,
-		restrictFilenames,
-		"--no-playlist",
-		"--no-part",
-		"-o", cachePath .. pathSep .. title .. ".mkv",
-		"--load-info-json", req_dl.infojson_filename
-	}
-	args = addOPTS(args, true)
-	VideoDownloadHandle = mp.command_native_async({
-		name = "subprocess",
-		args = args,
-		playback_only = false
-	}, function() end)
-	mp.register_event("log-message", listener)
-end
+REM where mpv-register.bat >nul 2>&1&& IF EXIST "%MPVBIN%\mpv.exe" "%MPVBIN%\mpv.exe" --unregister&& rmdir /s /q "%MPVBIN%"&& crud-path remove "%MPVBIN%"
 
-DL = function()
-	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
-	if currentEnabledOpt ~= lastEnabledOpt then
-		lastEnabledOpt = currentEnabledOpt
-		enabled = currentEnabledOpt ~= "false"
-	end
+REM IF EXIST "%MPVBIN%\mpv-register.cmd" move "%MPVBIN%\mpv-register.cmd" "%MPVBIN%\mpv-register.bat" >nul 2>&1&& IF DEFINED REMOVEMPV "%MPVBIN%\mpv.exe" --unregister&& rmdir /s /q "%MPVBIN%"&& crud-path remove "%MPVBIN%"
 
-	local index = tonumber(mp.get_property("playlist-pos"))
-	local count = tonumber(mp.get_property("playlist-count"))
-	if not index or not count or index < 0 or count <= 1 then
-		return
-	end
 
-	if index == count - 1 then
-		index = -1
-	end
+IF EXIST "%MPVBIN%\mpv.exe" move "%MPVBIN%\mpv.exe" "%TEMP%" >nul 2>&1&& where mpv.exe >nul 2>&1&& IF NOT EXIST "%MPVBIN%\mpv.exe" SET REMOVEMPV=1
+IF EXIST "%TEMP%\mpv.exe" move "%TEMP%\mpv.exe" "%MPVBIN%" >nul 2>&1&& IF DEFINED REMOVEMPV "%MPVBIN%\mpv.exe" --unregister&& rmdir /s /q "%MPVBIN%"&& crud-path remove "%MPVBIN%"
 
-	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
-	local is_supported = false
-	if nextItem then
-		for pat in opts.url_patterns:gmatch("[^,]+") do
-			if nextItem:match(pat) then
-				is_supported = true
-				break
-			end
-		end
-	end
-	if not enabled or not is_supported then
-		return
-	end
+IF EXIST "%MPVBIN%\updater.bat" IF EXIST "%MPVBIN%\vulkan-1.dll" rclone copy --ignore-times --progress "%MPVBIN%" "%TEMP%\mpv" --min-age 11d --include "*.dll"&& IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%TEMP%\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& move "%TEMP%\mpv\vulkan-1.dll" "%MPVBIN%" >nul 2>&1&& rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+IF EXIST "%MPVBIN%\updater.bat" rclone delete --progress "%MPVBIN%" --min-age 3M --include "mpv.exe" --include "*.dll"&& IF NOT EXIST "%MPVBIN%\mpv.exe" rclone delete --progress "%MPVBIN%" --exclude "portable_config/**"
+IF EXIST "%MPVBIN%\mpv.exe" IF EXIST "%MPVBIN%\updater.bat" IF EXIST "%MPVBIN%\vulkan-1.dll" start "" /b cmd /c "%MPVBIN%\updater.bat"
+IF NOT EXIST "%MPVBIN%\updater.bat" IF EXIST "%MPVBIN%\mpv.exe" rclone move --ignore-times --progress "%MPVBIN%" "%TEMP%\mpv" --min-age 9d --include "mpv.*"&& IF NOT EXIST "%MPVBIN%\mpv.exe" rclone move --progress "%MPVBIN%" "%TEMP%\mpv" --exclude "portable_config/**"&& rclone rmdirs "%MPVBIN%"
+where mpv.exe >nul 2>&1|| where vcruntime140.dll >nul 2>&1&& "%PATHBIN%\ei" --retry 5 --dir "%MPVBIN%" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%MPVBIN%\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%MPVBIN%" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"&& IF EXIST "%TEMP%\mpv" rmdir /s /q "%TEMP%\mpv" >nul 2>&1
 
-	local cleanPath = nextItem:match("^([^?#]+)")
-	if cleanPath then
-		cleanPath = cleanPath:lower()
-		if cleanPath:match("%.zip$") or cleanPath:match("%.rar$") or cleanPath:match("%.7z$") or cleanPath:match("%.cb[zr]$") then
-			return
-		end
-	end
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%MPVBIN%\mpv.exe" IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%MPVBIN%" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%MPVBIN%\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%MPVBIN%" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
 
-	if is_domain_in_list(nextItem, "exclude_preload") then
-		print("preload disabled for excluded domain: " .. nextItem)
-		return
-	end
+REM where vcruntime140.dll >nul 2>&1&& IF EXIST "%MPVBIN%\mpv.exe" IF NOT EXIST "%MPVBIN%\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --dir "%MPVBIN%" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%MPVBIN%\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%MPVBIN%" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
 
-	nextIndex = index + 1
-	nextFile = nextItem
-	if nextFile and caught then
-		caught = false
-		mp.enable_messages("info")
-		if ytdl == "" then
-			findYTDLP()
-		end
-		local args = {
-			ytdl,
-			"--print-to-file", "playlist:%(filename)s", cachePath .. pathSep .. "temp.files",
-			"--dump-single-json",
-			"--write-info-json",
-			"--write-subs",
-			"--no-simulate",
-			"--skip-download",
-			restrictFilenames,
-			"--flat-playlist",
-			"--no-part",
-			"-o", cachePath .. pathSep .. "%(title)s.%(ext)s",
-			nextFile
-		}
-		args = addOPTS(args, false)
-		local getFormat = true
-		for _, v in pairs(args) do
-			if v == "-f" or v == "--format" then
-				getFormat = false
-			end
-		end
-		if getFormat and opts.format ~= nil and opts.format ~= "" then
-			table.insert(args, "-f")
-			table.insert(args, opts.format)
-		end
-		JsonDownloadHandle = mp.command_native_async({
-			name = "subprocess",
-			args = args,
-			capture_stdout = true,
-			capture_stderr = true,
-			playback_only = false
-		}, function(...) download_files(...) end)
-	end
-end
+where vcruntime140.dll >nul 2>&1&& where mpv.exe >nul 2>&1|| IF NOT EXIST "%MPVBIN%\mpv.exe" "%PATHBIN%\ei" --retry 5 --dir "%MPVBIN%" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF EXIST "%TEMP%\mpv\mpv.exe" rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+where mpv.exe >nul 2>&1|| IF NOT EXIST "%MPVBIN%\mpv.exe" "%PATHBIN%\ei" --retry 5 --dir "%MPVBIN%" mpv-player/mpv@git-release --regex "x86_64-w64-mingw32-full.zip"&& IF EXIST "%TEMP%\mpv\mpv.exe" rmdir /s /q "%TEMP%\mpv" >nul 2>&1|| IF EXIST "%TEMP%\mpv\mpv.exe" rclone move --delete-empty-src-dirs "%TEMP%\mpv" "%MPVBIN%"
+where mpv.exe >nul 2>&1|| IF EXIST "%MPVBIN%\mpv.exe" SET "PATH=%PATH%;%MPVBIN%"
+IF NOT EXIST "%MPVBIN%\mpv.exe" IF EXIST "%MPVBIN%" rmdir /s /q "%MPVBIN%"&& crud-path remove "%MPVBIN%"
 
-mp.add_hook("on_unload", 50, function()
-	waiter:kill()
-	waits = 0
-	mp.abort_async_command(JsonDownloadHandle)
-	mp.abort_async_command(AudioDownloadHandle)
-	mp.abort_async_command(VideoDownloadHandle)
-	mp.unregister_event(listener)
-	mp.unregister_event(errorHandler)
-	caught = true
-end)
+for /f "delims=" %%F in ('where mpv 2^>nul') do set mpvwin=%%F
+for %%I in (%mpvwin%) do set mpvwininstall=%%~dpIportable_config
+IF EXIST "%mpvwininstall%" IF EXIST "%CMDER_ROOT%\opt\mpv" "%CMDER_ROOT%\opt\mpv\mpv" --unregister&& rmdir /s /q "%CMDER_ROOT%\opt\mpv"
+IF EXIST "%MPVBIN%\mpv.exe" IF EXIST "%CMDER_ROOT%\opt\mpv" "%CMDER_ROOT%\opt\mpv\mpv" --unregister&& rmdir /s /q "%CMDER_ROOT%\opt\mpv"
+IF EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpv\vulkan-1.dll" rclone copy --ignore-times --progress "%CMDER_ROOT%\opt\mpv" "%TEMP%\mpv" --min-age 11d --include "*.dll"&& IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%TEMP%\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& move "%TEMP%\mpv\vulkan-1.dll" "%CMDER_ROOT%\opt\mpv" >nul 2>&1&& rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+IF EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" rclone delete --progress "%CMDER_ROOT%\opt\mpv" --min-age 3M --include "mpv.exe" --include "*.dll"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" rclone delete --progress "%CMDER_ROOT%\opt\mpv" --exclude "portable_config/**"
+IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" IF EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpv\vulkan-1.dll" start "" /b cmd /c "%CMDER_ROOT%\opt\mpv\updater.bat"
 
-mp.observe_property("playlist-count", "number", function()
-	if skipInitial == true then
-		DL()
-	else
-		skipInitial = true
-	end
-end)
+IF NOT EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" rclone delete --progress "%CMDER_ROOT%\opt\mpv" --min-age 9d --include "mpv.*"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" rclone delete --progress "%CMDER_ROOT%\opt\mpv" --exclude "portable_config/**"&& rclone rmdirs "%CMDER_ROOT%\opt\mpv"
 
-mp.register_event("file-loaded", DL)
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%mpvwininstall%" IF NOT EXIST "%MPVBIN%\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
 
-local function deletePreload(file)
-	if not file or file == "" then return end
-	if file:find("%.NA%s?$") then
-		file = file:gsub("%.NA%s?$", "")
-		_, file = utils.split_path(file)
-	end
-	if platform_is_windows then
-		local safeCache = cachePath:gsub("'", "''")
-		local safeFile = file:gsub("'", "''"):gsub("’", "’’")
-		local ps_command = "Get-ChildItem -LiteralPath '" .. safeCache .. "' -Filter '" .. safeFile .. ".*' -ErrorAction SilentlyContinue | Remove-Item -Force"
-		exec({"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_command})
-	else
-		local safeCache = cachePath:gsub('"', '\\"')
-		local safeFile = file:gsub('"', '\\"'):gsub("`", "\\`"):gsub("%$", "\\$")
-		os.execute('rm -f "' .. safeCache .. pathSep .. safeFile .. '"* >/dev/null 2>&1')
-	end
-end
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF EXIST "%TEMP%\mpv\vulkan-1.dll" rmdir /s /q "%TEMP%\mpv" >nul 2>&1&& IF NOT EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
 
-mp.register_event("shutdown", function()
-	mp.abort_async_command(AudioDownloadHandle)
-	mp.abort_async_command(VideoDownloadHandle)
-	mp.abort_async_command(JsonDownloadHandle)
-	local tempFile = cachePath .. pathSep .. "temp.files"
-	local ftd = io.open(tempFile, "r")
-	if ftd then
-		for line in ftd:lines() do
-			if line:find("%.NA%s?$") then
-				deletePreload(line)
-			end
-		end
-		ftd:close()
-	end
-	ftd = io.open(tempFile, "a")
-	if ftd then
-		for _, v in pairs(filesToDelete) do
-			ftd:write(v .. "\n")
-			deletePreload(v)
-		end
-		ftd:close()
-	end
-end)
+REM where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpv\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
 
-local startupTempFile = cachePath .. pathSep .. "temp.files"
-local ftd = io.open(startupTempFile, "r")
-if ftd then
-	for line in ftd:lines() do
-		deletePreload(line)
-	end
-	ftd:close()
-	local clearFtd = io.open(startupTempFile, "w")
-	if clearFtd then
-		clearFtd:close()
-	end
-end
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%mpvwininstall%" IF NOT EXIST "%MPVBIN%\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"
+IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%mpvwininstall%" IF NOT EXIST "%MPVBIN%\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpv" mpv-player/mpv@git-release --regex "x86_64-w64-mingw32-full\.zip"
 
-mp.add_key_binding("Y", "toggle_ytdl_preload", function()
-	enabled = not enabled
-	if enabled == true then
-		DL()
-	end
-	mp.osd_message("enable_ytdl_preload=" .. tostring(enabled))
-end)
+REM IF "%VERSION%" == "6.1" (
+REM SET PATHBIN=%USERPROFILE%\.ei
+REM ) ELSE (
+REM IF EXIST "%MPVBIN%\yt-dlp.exe2" (
+REM SET PATHBIN=%MPVBIN%
+REM ) ELSE (
+REM SET PATHBIN=%USERPROFILE%\.ei
+REM )
+REM )
+REM SET MPVBIN=%USERPROFILE%\mpv
 
-mp.add_key_binding("Alt+y", "toggle_expand_playlist", function()
-	expandPlaylist = not expandPlaylist
-	mp.osd_message("expand_playlist_preload=" .. tostring(expandPlaylist))
-end)
+IF EXIST "%PATHBIN%\yt-dlp.exe" IF NOT "%VERSION%" == "6.1" move "%PATHBIN%\yt-dlp.exe" "%PATHBIN%\youtube-dl.exe">nul 2>&1
+where yt-dlp.exe >nul 2>&1&& IF EXIST "%PATHBIN%\youtube-dl.exe" del "%PATHBIN%\youtube-dl.exe"
+where yt-dlp.exe >nul 2>&1|| IF NOT "%VERSION%" == "6.1" "%PATHBIN%\youtube-dl.exe" --update --ignore-config --no-plugin-dirs --no-js-runtimes 2>nul|| IF NOT EXIST "%PATHBIN%\youtube-dl.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%PATHBIN%" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe --alias youtube-dl
+IF EXIST "%PATHBIN%\youtube-dl.exe" move "%PATHBIN%\youtube-dl.exe" "%PATHBIN%\yt-dlp.exe">nul 2>&1
 
-mp.add_key_binding("Ctrl+f", "toggle_keep_faults", function()
-	if toggleFaults == "" then
-		toggleFaults = tostring(mp.get_opt(mp.get_script_name() .. "_keep_faults") or opts.keep_faults)
-	end
-	if toggleFaults == "true" then
-		toggleFaults = "false"
-	else
-		toggleFaults = "true"
-	end
-	mp.osd_message("keep_faults=" .. tostring(toggleFaults))
-end)
+IF "%VERSION%" == "6.1" "%PATHBIN%\yt-dlp.exe" --update --ignore-config --no-plugin-dirs --no-js-runtimes 2>nul|| "%PATHBIN%\ei" --retry 5 --dir "%PATHBIN%" "https://github.com/nicolaasjan/yt-dlp/releases/latest/download/yt-dlp_win7.exe" --alias yt-dlp
+
+IF NOT "%VERSION%" == "6.1" IF EXIST "%PATHBIN%\deno.exe" move "%PATHBIN%\deno.exe" "%CMDER_ROOT%\bin\deno.exe">nul 2>&1
+where deno >nul 2>&1&& IF EXIST "%CMDER_ROOT%\bin\deno.exe" del "%CMDER_ROOT%\bin\deno*.exe"
+IF "%VERSION%" == "6.1" "%PATHBIN%\deno.exe" upgrade 2>nul|| IF NOT EXIST "%PATHBIN%\deno.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%PATHBIN%" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+where deno >nul 2>&1|| "%CMDER_ROOT%\bin\deno.exe" upgrade 2>nul|| IF NOT EXIST "%CMDER_ROOT%\bin\deno.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\bin" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+IF EXIST "%CMDER_ROOT%\bin\deno.exe" move "%CMDER_ROOT%\bin\deno.exe" "%PATHBIN%\deno.exe">nul 2>&1
+
+where uvx >nul 2>&1&& IF EXIST "%CMDER_ROOT%\bin\yt-dlp.exe" del /q "%CMDER_ROOT%\bin\yt-dlp.exe"
+where uvx >nul 2>&1|| IF NOT "%VERSION%" == "6.1" "%CMDER_ROOT%\bin\yt-dlp.exe" --update --ignore-config --no-plugin-dirs --no-js-runtimes 2>nul|| IF NOT EXIST "%CMDER_ROOT%\bin\yt-dlp.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\bin" "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe"
+
+IF EXIST "%PATHBIN%\ffplay.exe" rclone delete --progress "%PATHBIN%" --include "ffplay.exe" --min-age 2M
+IF EXIST "%PATHBIN%\ffmpeg.exe" IF NOT EXIST "%PATHBIN%\ffplay.exe" rclone delete --progress "%PATHBIN%" --min-age 3M --include "*.{exe.old,shim}" --include "ff*.exe"
+
+REM where ffmpeg >nul 2>&1|| "%PATHBIN%\ei" --retry 5 --skip-path --dir "%PATHBIN%" https://github.com/mpv-easy/mpv-easy/releases/download/nightly/ffmpeg-windows.zip
+where ffplay >nul 2>&1|| IF NOT EXIST "%CMDER_ROOT%\bin\ffplay.exe" "%drawin%" download --select ffmpeg-master-{tag}-win64-gpl.zip --install-file ffmpeg.exe --install-file ffplay.exe --install-file ffprobe.exe --output "%PATHBIN%" yt-dlp/FFmpeg-Builds|| "%PATHBIN%\ei" --retry 5 --skip-path --dir "%PATHBIN%" https://github.com/mpv-easy/mpv-easy/releases/download/nightly/ffmpeg-windows.zip
+
+IF NOT DEFINED mpvwin for /f "delims=" %%F in ('where mpv 2^>nul') do set mpvwin=%%F
+IF NOT DEFINED mpvwin IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" SET mpvwin="%CMDER_ROOT%\opt\mpv\mpv.exe"
+IF NOT DEFINED mpvwin IF EXIST "%MPVBIN%\mpv.exe" SET mpvwin="%MPVBIN%\mpv.exe"
+IF NOT EXIST "%mpvwininstall%" for %%I in (%mpvwin%) do set mpvwininstall=%%~dpIportable_config
+REM IF EXIST "%mpvwininstall%" IF EXIST "%APPDATA%\mpv" rmdir /s /q "%APPDATA%\mpv" "%LOCALAPPDATA%\mpv"
+REM IF NOT EXIST "%mpvwin%" IF EXIST "%APPDATA%\mpv" rmdir /s /q "%APPDATA%\mpv" "%LOCALAPPDATA%\mpv"
+IF NOT EXIST "%mpvwininstall%" SET mpvwininstall=%APPDATA%\mpv
+IF NOT EXIST "%mpvwin%" GOTO notmpvwin
+ECHO "%mpvwin%"
+ECHO "%mpvwininstall%"
+IF DEFINED RcloneBackup IF NOT DEFINED shutdownpc IF EXIST "%mpvwin%" rclone sync --update --progress %remote%:Rclone/Cmder/opt/mpv/portable_config --include "recent.json" --include "*.bat" --include "input.conf" --include "/mpv*.conf" "%mpvwininstall%"
+IF EXIST "%mpvwininstall%\scripts" rclone %copysync% --update --progress "%mpvwininstall%" --include "recent.json" --include "*.bat" --include "input.conf" --include "/mpv*.conf" %remote%:Rclone/Cmder/opt/mpv/portable_config
+IF NOT DEFINED RcloneBackup IF EXIST "%mpvwin%" rclone sync --update --progress %remote%:Rclone/Cmder/opt/mpv/portable_config --include "recent.json" --include "*.bat" --include "input.conf" --include "/mpv*.conf" "%mpvwininstall%"
+IF DEFINED shutdownpc IF NOT EXIST "%mpvwininstall%\scripts" IF EXIST "%mpvwin%" rclone sync --update --progress %remote%:Rclone/Cmder/opt/mpv/portable_config --include "recent.json" --include "*.bat" --include "input.conf" --include "/mpv*.conf" "%mpvwininstall%"
+where aria2c
+IF NOT DEFINED shutdownpc2 call "%mpvwininstall%\mpv-scripts-update-aria2.bat"
+
+:notmpvwin
+
+IF EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" rclone delete "%CMDER_ROOT%\opt\mpv.net" --min-age 2M --include "libmpv-2.dll"
+
+REM where mpvnet >nul 2>&1|| IF NOT "%VERSION%" == "6.1" IF NOT EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" "%PATHBIN%\ei" --retry 5 --skip-path mpvnet-player/mpv.net --regex "portable-x64\.zip" --dir "%CMDER_ROOT%\opt" --alias mpv.net&& echo del "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll"
+
+IF EXIST "%CMDER_ROOT%\opt\mpv.net\mpvnet.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" "%drawin%" download --select mpv-dev-x86_64-*.7z --output "%TEMP%\mpv-dev.7z" shinchiro/mpv-winbuild-cmake&& rclone --progress --ignore-times archive extract "%TEMP%\mpv-dev.7z" "%CMDER_ROOT%\opt\mpv.net" --include "libmpv-2.dll"&& del "%TEMP%\mpv-dev.7z"
+IF EXIST "%CMDER_ROOT%\opt\mpv.net\mpvnet.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" "%drawin%" download --select mpv-dev-x86_64-*.7z --output "%TEMP%\mpv-dev.7z" shinchiro/mpv-winbuild-cmake&& rclone --progress --ignore-times archive extract "%TEMP%\mpv-dev.7z" "%CMDER_ROOT%\opt\mpv.net" --include "libmpv-2.dll"&& del "%TEMP%\mpv-dev.7z"
+IF EXIST "%CMDER_ROOT%\opt\mpv.net\mpvnet.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" "%drawin%" download --select mpv-dev-x86_64-*.7z --output "%TEMP%\mpv-dev.7z" shinchiro/mpv-winbuild-cmake&& rclone --progress --ignore-times archive extract "%TEMP%\mpv-dev.7z" "%CMDER_ROOT%\opt\mpv.net" --include "libmpv-2.dll"&& del "%TEMP%\mpv-dev.7z"
+IF EXIST "%CMDER_ROOT%\opt\mpv.net\mpvnet.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpv.net\libmpv-2.dll" rmdir /s /q "%CMDER_ROOT%\opt\mpv.net"
+
+for /f "delims=" %%F in ('where mpvnet 2^>nul') do set mpvnetwin=%%F
+for %%I in (%mpvnetwin%) do set mpvnetwininstall=%%~dpIportable_config
+IF NOT EXIST "%mpvnetwininstall%" IF NOT EXIST "%mpvnetwin%" IF EXIST "%CMDER_ROOT%\opt\mpv.net\portable_config" SET mpvnetwininstall=%CMDER_ROOT%\opt\mpv.net\portable_config
+IF EXIST "%mpvnetwininstall%" IF EXIST "%APPDATA%\mpv.net" rmdir /s /q "%APPDATA%\mpv.net"
+REM IF NOT EXIST "%mpvnetwin%" IF EXIST "%APPDATA%\mpv.net" rmdir /s /q "%APPDATA%\mpv.net"
+IF EXIST "%mpvnetwininstall%" IF EXIST "%LOCALAPPDATA%\mpv.net\scripts" IF EXIST "%CMDER_ROOT%\opt\mpv.net\mpvnet.exe" rmdir /s /q "%LOCALAPPDATA%\mpv.net"
+REM IF NOT EXIST "%mpvnetwin%" IF EXIST "%LOCALAPPDATA%\mpv.net\scripts" rmdir /s /q "%LOCALAPPDATA%\mpv.net"
+IF EXIST %PROGRAMFILES%\mpv.net IF NOT EXIST "%mpvnetwininstall%" SET mpvnetwininstall=%APPDATA%\mpv.net
+where mpvnet.com >nul 2>&1&& IF NOT EXIST "%mpvnetwininstall%" SET mpvnetwininstall=%APPDATA%\mpv.net
+where mpvnet.com >nul 2>&1|| where mpvnet.exe >nul 2>&1&& IF NOT EXIST "%mpvnetwininstall%" SET mpvnetwininstall=%LOCALAPPDATA%\mpv.net
+IF NOT EXIST "%mpvnetwininstall%" IF NOT EXIST "%mpvnetwin%" IF EXIST "%CMDER_ROOT%\opt\mpv.net" SET mpvnetwininstall=%CMDER_ROOT%\opt\mpv.net\portable_config
+IF NOT DEFINED mpvnetwininstall GOTO notmpvnetwin
+IF EXIST "%mpvnetwin%" ECHO "%mpvnetwin%"
+ECHO "%mpvnetwininstall%"
+IF DEFINED RcloneBackup IF NOT DEFINED shutdownpc IF DEFINED mpvnetwininstall rclone sync --update --progress %remote%:Rclone/Cmder/opt/mpv.net/portable_config --include "recent.json" --include "*.bat" --include "input.conf" --include "mpv*.conf" --include "settings.xml" "%mpvnetwininstall%"
+IF EXIST "%mpvnetwininstall%\scripts" rclone %copysync% --update --progress "%mpvnetwininstall%" --include "recent.json" --include "*.bat" --include "input.conf" --include "mpv*.conf" --include "settings.xml" %remote%:Rclone/Cmder/opt/mpv.net/portable_config
+IF NOT DEFINED RcloneBackup IF DEFINED mpvnetwininstall rclone sync --update --progress %remote%:Rclone/Cmder/opt/mpv.net/portable_config --include "recent.json" --include "*.bat" --include "input.conf" --include "mpv*.conf" --include "settings.xml" "%mpvnetwininstall%"
+
+IF NOT DEFINED shutdownpc2 IF EXIST "%mpvnetwininstall%\mpv-scripts-update-aria2.bat" call "%mpvnetwininstall%\mpv-scripts-update-aria2.bat"
+
+:notmpvnetwin
+
+IF EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" rclone copy --ignore-times --progress "%CMDER_ROOT%\opt\mpvbeta" "%TEMP%\mpv" --min-age 11d --include "*.dll"&& IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%TEMP%\mpv" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& move "%TEMP%\mpv\vulkan-1.dll" "%CMDER_ROOT%\opt\mpvbeta" >nul 2>&1&& rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+IF EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" rclone delete --progress "%CMDER_ROOT%\opt\mpvbeta" --min-age 3M --include "mpv.exe" --include "*.dll"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" rclone delete --progress "%CMDER_ROOT%\opt\mpvbeta" --exclude "portable_config/**"
+REM IF NOT DEFINED shutdownpc IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" start "" /Min cmd /c "%CMDER_ROOT%\opt\mpvbeta\updater.bat"
+IF NOT DEFINED shutdownpc IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" start "" /b cmd /c "%CMDER_ROOT%\opt\mpvbeta\updater.bat"
+IF DEFINED shutdownpc IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" cmd /c "%CMDER_ROOT%\opt\mpvbeta\updater.bat"
+
+IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" rclone move --ignore-times --progress "%CMDER_ROOT%\opt\mpvbeta" "%TEMP%\mpv" --min-age 9d --include "mpv.*"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" rclone move --progress "%CMDER_ROOT%\opt\mpvbeta" "%TEMP%\mpv" --exclude "portable_config/**"&& rclone rmdirs "%CMDER_ROOT%\opt\mpvbeta"
+
+REM IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.com" IF EXIST "%mpvwin%" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/shinchiro/mpv-winbuild-cmake --regex "mpv-x86_64-2.*\.7z"
+
+REM where vcruntime140.dll >nul 2>&1&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& rclone delete "%CMDER_ROOT%\opt\mpvbeta" --exclude "vulkan-1.dll" --exclude "portable_config/**"&& "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
+
+REM where vcruntime140.dll >nul 2>&1&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/zhongfly/mpv-winbuild --regex "mpv-x86_64-2.*\.7z"
+
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/shinchiro/mpv-winbuild-cmake --regex "mpv-x86_64-2.*\.7z"&& IF EXIST "%TEMP%\mpv" rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF EXIST "%TEMP%\mpv\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/shinchiro/mpv-winbuild-cmake --regex "mpv-x86_64-2.*\.7z"
+
+REM where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\vulkan-1.dll" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\updater.bat" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" https://github.com/shinchiro/mpv-winbuild-cmake --regex "mpv-x86_64-2.*\.7z"
+
+where vcruntime140.dll >nul 2>&1&& IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-pc-windows-msvc\.zip"&& IF EXIST "%TEMP%\mpv\mpv.exe" rmdir /s /q "%TEMP%\mpv" >nul 2>&1
+IF EXIST "%CMDER_ROOT%\opt" IF NOT EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" "%PATHBIN%\ei" --retry 5 --skip-path --dir "%CMDER_ROOT%\opt\mpvbeta" mpv-player/mpv@git-release --regex "x86_64-w64-mingw32-full\.zip"&& IF EXIST "%TEMP%\mpv\mpv.exe" rmdir /s /q "%TEMP%\mpv" >nul 2>&1|| IF EXIST "%TEMP%\mpv\mpv.exe" rclone move --delete-empty-src-dirs "%TEMP%\mpv" "%CMDER_ROOT%\opt\mpvbeta" >nul 2>&1
+
+REM IF EXIST "%PATHBIN%" rmdir /s /q "%PATHBIN%"
+
+IF EXIST "%CMDER_ROOT%" echo IF EXIST "%%CMDER_ROOT%%\opt\mpvbeta\mpv.exe" %%lib_path%% enhance_path "%%CMDER_ROOT%%\opt\mpvbeta"> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+IF EXIST "%CMDER_ROOT%\opt\mpv\mpv.exe" echo IF EXIST "%%CMDER_ROOT%%\opt\mpv\mpv.exe" SET "PATH=%%CMDER_ROOT%%\opt\mpv;%%PATH%%">> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+REM IF EXIST "%CMDER_ROOT%" echo IF EXIST "%%CMDER_ROOT%%\opt\mpvbeta\mpv.exe" SET "PATH=%%PATH%%;%%CMDER_ROOT%%\opt\mpvbeta">> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%" echo IF EXIST "%%CMDER_ROOT%%\opt\mpv.net\mpvnet.exe" %%lib_path%% enhance_path "%%CMDER_ROOT%%\opt\mpv.net">> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%\bin\yt-dlp.exe" echo doskey mpv=call yt-dlp --update --ignore-config --no-js-runtimes --no-plugin-dirs^^^& call mpv --ytdl-raw-options-append=no-js-runtimes= --script-opts-append=ytdl_preload-ytdl_opt22=--no-js-runtimes $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%\bin\yt-dlp.exe" echo doskey yt-dlp="%CMDER_ROOT%\bin\yt-dlp.exe" --update --download-archive "%TEMP%\yt-dlp_temp\ytdl-archive.txt" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo IF EXIST "%UVPYTHON%" doskey yt-dlp=uvx --prerelease=allow --with "https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip" "yt-dlp[default,curl-cffi]" --download-archive "%TEMP%\yt-dlp_temp\ytdl-archive.txt" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+REM IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo IF EXIST "%UVPYTHON%" doskey yt-dlp=uvx --prerelease=allow --with "yt-dlp[default,curl-cffi],https://github.com/yt-dlp-plugins/yt-dlp-animein/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-idlixku/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-animepahe/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-anikoto/archive/main.zip,https://github.com/kekkodance/yt-dlp-vixsrc/archive/master.zip" --from "https://github.com/hamza-siddiq/yt-dlp-page-stream/archive/refs/heads/main.zip" yt-dlp-page-stream --download-archive "%TEMP%\yt-dlp_temp\ytdl-archive.txt" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+REM IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo IF EXIST "%UVPYTHON%" doskey mpv=uvx --prerelease=allow --with "yt-dlp[default,curl-cffi],https://github.com/yt-dlp-plugins/yt-dlp-animein/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-idlixku/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-animepahe/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-anikoto/archive/main.zip,https://github.com/kekkodance/yt-dlp-vixsrc/archive/master.zip" --from "https://github.com/hamza-siddiq/yt-dlp-page-stream/archive/refs/heads/main.zip" mpv.com --script-opts-append=ytdl_hook-ytdl_path=yt-dlp-page-stream $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo IF EXIST "%UVPYTHON%" doskey mpvv=uvx --pre --with "https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/kekkodance/yt-dlp-vixsrc/archive/master.zip" --from "yt-dlp[default,curl-cffi]" mpv.com --ytdl-raw-options-append=no-js-runtimes= --script-opts-append=ytdl_preload-ytdl_opt22=--no-js-runtimes $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo IF EXIST "%UVPYTHON%" doskey mpv=uvx --pre --with "https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/archive/refs/heads/main.zip" --from "yt-dlp[default,curl-cffi]" mpv.com $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo where mpvnet.com ^>nul 2^>^&1^&^& IF EXIST "%UVPYTHON%" doskey mpvnet=uvx --pre --with "https://codeberg.org/Jembut-Foundation/yt-dlp-animein/archive/main.zip,https://github.com/kekkodance/yt-dlp-vixsrc/archive/master.zip" --from "yt-dlp[default,curl-cffi]" mpvnet.com $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+REM IF EXIST "%CMDER_ROOT%" IF EXIST "%UVPYTHON%" echo where mpvnet ^>nul 2^>^&1^&^& where mpvnet.com ^>nul 2^>^&1^|^| IF EXIST "%UVPYTHON%" doskey mpvnet=uvx --pre --with "https://github.com/yt-dlp-plugins/yt-dlp-animein/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-idlixku/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-animepahe/archive/main.zip,https://github.com/yt-dlp-plugins/yt-dlp-anikoto/archive/main.zip,https://github.com/kekkodance/yt-dlp-vixsrc/archive/master.zip" --from "yt-dlp[default,curl-cffi]" mpvnet $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF NOT DEFINED shutdownpc IF EXIST "%CMDER_ROOT%\opt\mpvbeta\mpv.exe" call "%CMDER_ROOT%\opt\mpvbeta\portable_config\mpv-scripts-update-aria2.bat
+
+REM IF EXIST "%YTDLPCONFIG%\plugins" rmdir /s /q "%YTDLPCONFIG%\plugins" >nul 2>&1
+REM IF EXIST "%YTDLPCONFIG%\plugins" rclone delete "%YTDLPCONFIG%" --min-age 5d --rmdirs --include plugins/** >nul 2>&1
+IF EXIST "%YTDLPCONFIG%\plugins" rclone delete "%YTDLPCONFIG%" --min-age 9d --rmdirs --exclude yt-dlp.conf >nul 2>&1
+
+REM IF EXIST "%CMDER_ROOT%\bin\yt-dlp.exe" SET "PATH=%PATH%;%CMDER_ROOT%\bin"
+
+IF NOT EXIST "%APPDATA%\uv\tools\yt-dlp\Lib\site-packages\yt_dlp_plugins\extractor\animein" IF NOT EXIST "%UV_TOOL_DIR%\yt-dlp\Lib\site-packages\yt_dlp_plugins\extractor\animein" start "" /b cmd /c call aria2c --allow-overwrite --force-sequential https://codeberg.org/Jembut-Foundation/yt-dlp-animein/raw/branch/main/yt_dlp_plugins/extractor/animein/__init__.py https://codeberg.org/Jembut-Foundation/yt-dlp-animein/raw/branch/main/yt_dlp_plugins/extractor/animein/animein.py https://codeberg.org/Jembut-Foundation/yt-dlp-animein/raw/branch/main/yt_dlp_plugins/extractor/animein/common.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-animein\yt_dlp_plugins\extractor\animein"^|^| call aria2c --allow-overwrite --force-sequential https://github.com/yt-dlp-plugins/yt-dlp-animein/raw/refs/heads/main/yt_dlp_plugins/extractor/animein/__init__.py https://github.com/yt-dlp-plugins/yt-dlp-animein/raw/refs/heads/main/yt_dlp_plugins/extractor/animein/animein.py https://github.com/yt-dlp-plugins/yt-dlp-animein/raw/refs/heads/main/yt_dlp_plugins/extractor/animein/common.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-animein\yt_dlp_plugins\extractor\animein"
+
+REM start "" /b aria2c --allow-overwrite https://github.com/yt-dlp-plugins/yt-dlp-anikoto/archive/refs/heads/devel.zip --dir="%TEMP%" -o "yt-dlp-anikoto.zip"^&^& rclone --ignore-times archive extract "%TEMP%\yt-dlp-anikoto.zip" "%YTDLPCONFIG%\plugins" --include "*.py"
+
+REM start "" /b aria2c --allow-overwrite --force-sequential https://github.com/de-code/yt-dlp-plugin-xgcartoon/raw/refs/heads/main/yt_dlp_plugins/extractor/olevod_plugin.py https://github.com/de-code/yt-dlp-plugin-xgcartoon/raw/refs/heads/main/yt_dlp_plugins/extractor/xgcartoon_plugin.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-plugin-xgcartoon\yt_dlp_plugins\extractor"
+REM aria2c --allow-overwrite --force-sequential https://github.com/de-code/yt-dlp-plugin-xgcartoon/raw/refs/heads/main/yt_dlp_plugins/extractor/xgcartoon_plugin.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-plugin-xgcartoon\yt_dlp_plugins\extractor"
+
+REM start "" /b aria2c --allow-overwrite --force-sequential https://github.com/igsha/yt-dlp-plugins/raw/refs/heads/master/janus/yt_dlp_plugins/extractor/anidb.py --dir="%YTDLPCONFIG%\plugins\janus\yt_dlp_plugins\extractor"
+
+IF NOT EXIST "%APPDATA%\uv\tools\yt-dlp\Lib\site-packages\yt_dlp_plugins\extractor\streamingcommunity.py" IF NOT EXIST "%UV_TOOL_DIR%\yt-dlp\Lib\site-packages\yt_dlp_plugins\extractor\streamingcommunity.py" start "" /b aria2c --allow-overwrite --force-sequential https://github.com/Blu-Tiger/StreamingCommunity-yt-dlp-plugin/raw/refs/heads/main/yt_dlp_plugins/extractor/streamingcommunity.py  --dir="%YTDLPCONFIG%\plugins\StreamingCommunity-yt-dlp-plugin\yt_dlp_plugins\extractor"
+
+REM start "" /b cmd /c call aria2c --allow-overwrite --force-sequential https://codeberg.org/candrapersada/yt-dlp-mirainime/raw/branch/main/yt_dlp_plugins/extractor/mirainime.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-mirainime\yt_dlp_plugins\extractor"^|^| IF NOT EXIST "%YTDLPCONFIG%\plugins\yt-dlp-mirainime\yt_dlp_plugins\extractor" call aria2c --allow-overwrite --force-sequential https://github.com/yt-dlp-plugins/yt-dlp-mirainime/raw/refs/heads/main/yt_dlp_plugins/extractor/mirainime.py --dir="%YTDLPCONFIG%\plugins\yt-dlp-mirainime\yt_dlp_plugins\extractor"
+
+IF NOT EXIST "%APPDATA%\uv\tools\yt-dlp\Lib\site-packages\yt_dlp_plugins\postprocessor\chrome_cookie_unlock.py" IF NOT EXIST "%UV_TOOL_DIR%\yt-dlp\Lib\site-packages\yt_dlp_plugins\postprocessor\chrome_cookie_unlock.py" start "" /b aria2c --allow-overwrite "https://github.com/seproDev/yt-dlp-ChromeCookieUnlock/releases/latest/download/yt-dlp-ChromeCookieUnlock.zip" --dir="%YTDLPCONFIG%\plugins"
+
+REM rclone copyto --update %remote%:Rclone/Cmder/opt/yt-dlp/yt-dlp.conf "%YTDLPCONFIG%\yt-dlp.conf"&& rclone copyto --update "%YTDLPCONFIG%\yt-dlp.conf" %remote%:Rclone/Cmder/opt/yt-dlp/yt-dlp.conf
+rclone copy --update %remote%:Rclone/Cmder/opt/yt-dlp "%YTDLPCONFIG%" --include "*.conf" --include "mirainime.py"&& rclone copy --update "%YTDLPCONFIG%" %remote%:Rclone/Cmder/opt/yt-dlp --include "mirainime.py"&& rclone touch "%YTDLPCONFIG%\plugins\yt-dlp-mirainime" --recursive
+IF EXIST "%CMDER_ROOT%\opt\yt-dlp\cookies.txt" del "%CMDER_ROOT%\opt\yt-dlp\cookies.txt"
+IF EXIST "%TEMP%" echo --paths temp:"${TEMP}/yt-dlp_temp"> "%YTDLPCONFIG%\config"
+IF NOT EXIST "%YTDLPCONFIG%\yt-dlp.conf" IF EXIST "%CMDER_ROOT%\opt\yt-dlp\yt-dlp.conf" echo --config-location "%CMDER_ROOT%\opt\yt-dlp\yt-dlp.conf">> "%YTDLPCONFIG%\config"
+IF EXIST "%YTDLPCONFIG%\yt-dlp.conf" echo --config-location "%YTDLPCONFIG%\yt-dlp.conf">> "%YTDLPCONFIG%\config"
+where node >nul 2>&1&& echo --js-runtimes node>> "%YTDLPCONFIG%\config"
+where bun >nul 2>&1&& echo --js-runtimes bun>> "%YTDLPCONFIG%\config"
+
+REM where firefox >nul 2>&1|| IF NOT EXIST "%ProgramFiles%\Mozilla Firefox\firefox.exe" IF NOT EXIST "%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data" IF EXIST "%CMDER_ROOT%" echo --cookies "%YTDLPCONFIG%\cookies.txt">> "%YTDLPCONFIG%\config"
+REM IF NOT EXIST "%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data" IF EXIST "%CMDER_ROOT%" echo --cookies "%YTDLPCONFIG%\cookies.txt">> "%YTDLPCONFIG%\config"
+IF EXIST "%CMDER_ROOT%" echo --cookies "%YTDLPCONFIG%\cookies.txt">> "%YTDLPCONFIG%\config"
+
+IF EXIST "%LOCALAPPDATA%\Chromium\User Data" echo #--cookies-from-browser chromium>> "%YTDLPCONFIG%\config"
+IF EXIST "%LOCALAPPDATA%\Supermium\User Data" echo #--cookies-from-browser chromium:"%LOCALAPPDATA%\Supermium\User Data">> "%YTDLPCONFIG%\config"
+REM IF EXIST "%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data" echo --cookies-from-browser brave>> "%YTDLPCONFIG%\config"&& IF EXIST "%YTDLPCONFIG%\cookies.txt" del "%YTDLPCONFIG%\cookies.txt"
+REM IF EXIST "%LOCALAPPDATA%\Google\Chrome\User Data" echo --cookies-from-browser chrome>> "%YTDLPCONFIG%\config"
+REM IF EXIST "%ProgramFiles%\Google\Chrome" echo --cookies-from-browser chrome>> "%YTDLPCONFIG%\config"
+
+IF EXIST "%ProgramFiles%\Mozilla Firefox\firefox.exe" echo --cookies-from-browser firefox>> "%YTDLPCONFIG%\config"&& IF EXIST "%YTDLPCONFIG%\cookies.txt" del "%YTDLPCONFIG%\cookies.txt"
+where firefox >nul 2>&1&& echo --cookies-from-browser firefox>> "%YTDLPCONFIG%\config"&& IF EXIST "%YTDLPCONFIG%\cookies.txt" del "%YTDLPCONFIG%\cookies.txt"
+
+REM where firefox >nul 2>&1&& (IF EXIST "%YTDLPCONFIG%\cookies.txt" echo del "%YTDLPCONFIG%\cookies.txt"">> "%CMDER_ROOT%\config\profile.d\mpv.bat")|| IF EXIST "%YTDLPCONFIG%\cookies.txt" IF EXIST "%ProgramFiles%\Mozilla Firefox\firefox.exe" (echo del "%YTDLPCONFIG%\cookies.txt">> "%CMDER_ROOT%\config\profile.d\mpv.bat") else IF EXIST "%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data" (echo del "%YTDLPCONFIG%\cookies.txt">> "%CMDER_ROOT%\config\profile.d\mpv.bat")
+
+IF EXIST "%CMDER_ROOT%\opt\Ventoy" echo doskey Ventoy2Disk="%CMDER_ROOT%\opt\Ventoy\altexe\Ventoy2Disk_X64.exe" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"&& echo doskey VentoyPlugson="%CMDER_ROOT%\opt\Ventoy\altexe\VentoyPlugson_X64.exe" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+IF EXIST "%CMDER_ROOT%\opt\Ventoy" echo doskey VentoyVlnk="%CMDER_ROOT%\opt\Ventoy\VentoyVlnk.exe" $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+IF EXIST "%CMDER_ROOT%\opt\Ventoy" echo %%lib_path%% enhance_path "%CMDER_ROOT%\opt\Ventoy">> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+where aria2-next >nul 2>&1&& echo where aria2-next ^>nul 2^>^&1^&^& doskey aria2c=aria2-next $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+IF EXIST "%CMDER_ROOT%\bin\ublockdns.exe" echo doskey ublockdns=ublockdns run -profile wv13kash $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+IF EXIST "%CMDER_ROOT%\bin\ublockdns.exe" IF EXIST "%CMDER_ROOT%\opt\gsudo" echo doskey ubadmin="%CMDER_ROOT%\opt\gsudo\x64\gsudo" ublockdns run -profile wv13kash $*>> "%CMDER_ROOT%\config\profile.d\mpv.bat"
+
+SET YTBACKUP=%~dp0..\ytmpvbackuprclone
+IF EXIST "%YTBACKUP%" ECHO %YTBACKUP%
+timeout /t 10 /nobreak
+IF EXIST "%YTBACKUP%" rclone sync --update --progress "%~dp0\" --exclude "RcloneBackup.7z" --exclude "RcloneBackup.zip" --exclude "rclone.conf" --exclude "*LOG*" %remote%:Rclone/ytmpvbackuprclone
+IF EXIST "%YTBACKUP%" IF EXIST "%~dp0..\Youtube Game" rclone sync --update --progress "%~dp0..\Youtube Game" --include "*.{conf,m3u,m3u8}" %remote%:"Rclone/Youtube Game"
+IF EXIST "%YTBACKUP%" IF NOT EXIST "%~dp0..\Youtube Game" rclone copy --update --progress %remote%:"Rclone/Youtube Game" --include "*.{conf,m3u,m3u8}" "%~dp0..\Youtube Game"
+
+IF EXIST "%YTBACKUP%" IF EXIST "%~dp0..\Youtube Game" rclone sync --progress %remote%:"Rclone/Youtube Game" --include "*.{m3u,m3u8}" "%~dp0..\Youtube Game"
+
+rem IF EXIST "%YTBACKUP%" IF EXIST "%~dp0..\Youtube Game" rclone delete "%~dp0..\Youtube Game" --include "ytdl-archive.txt"
+IF EXIST "%YTBACKUP%" IF EXIST "%~dp0..\Youtube Game" rclone rmdirs "%~dp0..\Youtube Game"
+REM IF EXIST "%CMDER_ROOT%\opt\yt-dlp\yt-dlp_temp" rclone purge "%CMDER_ROOT%\opt\yt-dlp\yt-dlp_temp"
+
+rem IF EXIST "%TEMP%" rclone purge "%TEMP%" >nul 2>&1 & rclone rmdirs "%TEMP%" >nul 2>&1 & rclone delete  "%CMDER_ROOT%" --include "README.md" --include "Readme.md" --include "LICENSE" >nul 2>&1
+
+IF EXIST "%TEMP%" rclone delete "%TEMP%" --min-age 9d >nul 2>&1 & rclone rmdirs "%TEMP%" >nul 2>&1 & rclone delete "%CMDER_ROOT%" --include "README.md" --include "Readme.md" --include "LICENSE" --include "/docs/*" >nul 2>&1
+
+call PowerShell Clear-RecycleBin -force -ErrorAction:Ignore
+
+IF EXIST "%LocalAppData%\rclone\vfs" rclone delete "%LocalAppData%\rclone" --min-age 1M
+IF EXIST "%LocalAppData%\rclone\vfs" rclone rmdirs "%LocalAppData%\rclone"
+
+IF EXIST "%ProgramFiles%\FreeTube\FreeTube.exe" rclone copy --update --progress %remote%:"Rclone/FreeTube data" --include "playlists.db" --include "profiles.db" --include "settings.db" "%APPDATA%\FreeTube"& rclone copy --update --progress "%APPDATA%\FreeTube" --include "playlists.db" --include "profiles.db" --include "settings.db" %remote%:"Rclone/FreeTube data"
+IF EXIST "%LOCALAPPDATA%\Programs\FreeTube\FreeTube.exe" rclone copy --update --progress %remote%:"Rclone/FreeTube data" --include "playlists.db" --include "profiles.db" --include "settings.db" "%APPDATA%\FreeTube"& rclone copy --update --progress "%APPDATA%\FreeTube" --include "playlists.db" --include "profiles.db" --include "settings.db" %remote%:"Rclone/FreeTube data"
+
+REM ECHO %remote% to %remote2%
+rclone dedupe --dedupe-mode newest MEGADrive:
+
+REM rclone --update --progress %copysync% %remote%:Rclone --exclude "RcloneBrowser/**" --exclude "RetroArch/**" %remote2%:Rclone
+REM IF EXIST "%PROGRAMFILES(X86)%\WinFsp" rclone --update --progress sync mydrive:Anime --include "*.{m3u,m3u8}" MEGADrive:Anime
+REM IF NOT EXIST "%PROGRAMFILES(X86)%\WinFsp" rclone --update --progress %copysync% mydrive:Anime --include "*.{m3u,m3u8}" MEGADrive:Anime
+REM rclone --progress copy MEGADrive:Anime --include "*.{m3u,m3u8}" mydrive:Anime
+
+rclone cleanup MEGADrive:
+where yt-dlp >nul 2>&1&& yt-dlp --rm-cache-dir --ignore-config
+where deno >nul 2>&1&& deno clean
+
+rclone --progress bisync MEGADrive:Rclone --filter "- /RcloneBrowser/**" --filter "- /RetroArch/**" --filter "+ /{Cmder,Youtube Game,ytmpvbackuprclone}**" --filter "+ *.{m3u,m3u8}" --filter "- *" --max-size 1M mydrive:Rclone --force --conflict-resolve path1 --conflict-loser delete --backup-dir1 MEGADrive:"Rclone Backup" 2>nul || rclone --progress bisync -v MEGADrive:Rclone --filter "- /RcloneBrowser/**" --filter "- /RetroArch/**" --filter "+ /{Cmder,Youtube Game,ytmpvbackuprclone}**" --filter "+ *.{m3u,m3u8}" --filter "- *" --max-size 1M mydrive:Rclone --resync
+
+REM rclone %copysync% -v --update --progress MEGADrive:Rclone mydrive:Rclone --exclude "RcloneBrowser/**" --exclude "RetroArch/**" --exclude "*.{mkv,mp3,mp4,rar,reg,srt,xbel,xbel.lock,vtt,zip}"&& rclone copy --size-only -v --progress mydrive:Rclone MEGADrive:Rclone --exclude "RcloneBrowser/**" --exclude "RetroArch/**" --exclude "*.{mkv,mp3,mp4,rar,reg,srt,xbel,xbel.lock,vtt,zip}"
+
+REM rclone --progress sync --update MEGADrive:Rclone mydrive:Rclone --exclude "Anime/**" --exclude "RcloneBrowser/**" --exclude "RetroArch/**" --exclude "*.{mkv,mp3,mp4,rar,reg,srt,xbel,xbel.lock,vtt,zip}"
+
+REM rclone --progress bisync -v MEGADrive:Rclone --include "*.{m3u,m3u8}" mydrive:Rclone|| rclone --progress bisync -v MEGADrive:Rclone --include "*.{m3u,m3u8}" mydrive:Rclone --resync
+
+REM rclone rmdirs mydrive:Rclone&& rclone rmdirs MEGADrive:Rclone
+
+rem echo @ECHO OFF> "%PATHBIN%\ts.bat"
+rem echo setlocal>> "%PATHBIN%\ts.bat"
+rem echo chcp 65001 ^> nul>> "%PATHBIN%\ts.bat"
+rem echo for /r %%%%F in (*.ts *.mkv *.mp4 ^*.flv) do (>> "%PATHBIN%\ts.bat"
+rem echo     ffmpeg -err_detect ignore_err -y -i "%%%%F" -metadata title="" -c:v libx264 -vf "scale='min(640,iw)':'min(360,ih)'" -c:a aac -crf 35 -b:a 48k -f mp4 "%%%%~dpnF.m4v">> "%PATHBIN%\ts.bat"
+rem echo     if not errorlevel 1 if exist "%%%%~dpnF.m4v" del /q "%%%%F">> "%PATHBIN%\ts.bat"
+rem echo )>> "%PATHBIN%\ts.bat"
+rem echo for /r %%%%a in (*.ts *.mkv *.mp4) do if exist "%%%%a" GOTO next3>> "%PATHBIN%\ts.bat"
+rem echo for /r %%%%a in (*.m4v) do move "%%%%~dpna.m4v" "%%%%~dpna.mp4">> "%PATHBIN%\ts.bat"
+rem echo endlocal>> "%PATHBIN%\ts.bat"
+rclone rmdirs "%LOCALAPPDATA%">nul 2>&1 & rclone rmdirs "%APPDATA%" >nul 2>&1 & rclone rmdirs "%CMDER_ROOT%" >nul 2>&1
+
+IF DEFINED RcloneBackup IF EXIST "%YTBACKUP%" rclone archive create %remote%:Rclone --exclude "Anime/**" --exclude "**RcloneBrowser/**" --exclude "Cmder Backup/**" --exclude "RetroArch/**" --exclude "**chromium*/**" "%~dp0RcloneBackup.zip"
+
+REM IF NOT DEFINED shutdownpc where scoop >nul 2>&1&& start "" /Min cmd /c scoop update *^&^& scoop cleanup *^&^& scoop cache rm *
+IF NOT DEFINED shutdownpc where scoop >nul 2>&1&& start "" /b cmd /c scoop update *^&^& scoop cleanup *^&^& scoop cache rm *
+
+IF NOT EXIST "%ProgramFiles%\UniGetUI\UniGetUI.exe" IF NOT EXIST "%LOCALAPPDATA%\Programs\UniGetUI\UniGetUI.exe" IF EXIST "%LOCALAPPDATA%\Programs\FreeTube\FreeTube.exe" cmd /c winget install -e --id FreeTube.FreeTube --silent --accept-package-agreements --accept-source-agreements
+IF NOT EXIST "%ProgramFiles%\UniGetUI\UniGetUI.exe" IF NOT EXIST "%LOCALAPPDATA%\Programs\UniGetUI\UniGetUI.exe" IF EXIST "%ProgramFiles%\FreeTube\FreeTube.exe" cmd /c winget install -e --id FreeTube.FreeTube --silent --accept-package-agreements --accept-source-agreements
+
+ECHO shutdownpc
+IF DEFINED shutdownpc timeout /t 60 /nobreak
+IF NOT DEFINED shutdownpc timeout /t 30 /nobreak
+IF DEFINED shutdownpc shutdown -a&& timeout /t 2 /nobreak
+%shutdownpc%
