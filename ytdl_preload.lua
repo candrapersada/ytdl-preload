@@ -3,13 +3,13 @@
 -- # make sure lines do not have trailing whitespace
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
 -- # at least on Windows, do not escape '\' in temp, just us a single one for each divider
-
+----------------------
 -- temp=C:\tmp\ytdl
 -- keep_faults=no
 -- ytdl_opt1=-N 5
 -- ytdl_opt2=--sub-langs en.*
 -- ytdl_opt#=etc
-
+----------------------
 local pathSep = package.config:sub(1, 1)
 local platform_is_windows = (pathSep == "\\")
 local nextIndex
