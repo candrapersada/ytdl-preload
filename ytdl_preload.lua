@@ -43,7 +43,7 @@ for k, v in pairs(opts) do
 		additionalOpts[k] = v
 	end
 end
-local cachePath = opts.temp
+local cachePath = mp.command_native({"expand-path", opts.temp})
 
 local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
 local chapter_list = {}
@@ -169,6 +169,22 @@ local fAudio = ""
 local dvID = ""
 local waits = 0
 local waiter
+local nextFile = ""
+
+local function replace_playlist_entry(idx, url, load_opts)
+	local count = tonumber(mp.get_property("playlist-count")) or 0
+	if idx < 0 or idx >= count then
+		return
+	end
+	mp.command_native({
+		name = "loadfile",
+		url = url,
+		flags = "insert-at",
+		index = idx,
+		options = load_opts or ""
+	})
+	mp.commandv("playlist-remove", idx + 1)
+end
 
 local function load_files(dtitle, fdestination)
 	local audio = ""
@@ -184,37 +200,25 @@ local function load_files(dtitle, fdestination)
 	if displayTitle == "" then
 		displayTitle = rawTitle:gsub('"', '\\"')
 	end
-	mp.command_native({
-		name = "loadfile",
-		url = fdestination .. ".mkv",
-		flags = "insert-at",
-		index = nextIndex,
-		options = audio .. 'force-media-title="' .. displayTitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID
-	})
-	mp.commandv("playlist-remove", nextIndex + 1)
+	local opts_str = audio .. 'force-media-title="' .. displayTitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID
+	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
 	caught = true
 	title = ""
 	cleanTitle = ""
 	fAudio = ""
 end
 
-local nextFile = ""
 local function errorHandler(event)
 	if event.prefix == mp.get_script_name() then
 		if string.find(event.text, "fragment not found") or string.find(event.text, "Unable to download video") or string.find(event.text, "aria2c exited") or string.find(event.text, "ffmpeg exited") then
 			print("error while downloading, reverting to url")
+			mp.unregister_event(errorHandler)
 			waiter:kill()
+			waits = 0
 			skipInitial = false
 			mp.abort_async_command(AudioDownloadHandle)
 			mp.abort_async_command(VideoDownloadHandle)
-			mp.command_native({
-				name = "loadfile",
-				url = nextFile,
-				flags = "insert-at",
-				index = nextIndex
-			})
-			mp.commandv("playlist-remove", nextIndex + 1)
-			mp.unregister_event(errorHandler)
+			replace_playlist_entry(nextIndex, nextFile)
 			caught = true
 		end
 	end
@@ -231,8 +235,7 @@ waiter = mp.add_periodic_timer(0.25, function()
 end, true)
 
 local function listener(event)
-	local cleanCache = cachePath:gsub("~/", "")
-	if not caught and event.prefix == mp.get_script_name() and string.find(event.text, "%[download%] Destination: ") and string.find(destination, cleanCache, 1, true) then
+	if not caught and event.prefix == mp.get_script_name() and string.find(event.text, "%[download%] Destination: ") and string.find(destination, cachePath, 1, true) then
 		mp.unregister_event(listener)
 		if fAudio == "" then
 			load_files(title, destination)
@@ -268,16 +271,17 @@ local function addOPTS(old, fdrop)
 	for i = 1, 99 do
 		local v = additionalOpts["ytdl_opt" .. i]
 		if v and v ~= "" then
-			if string.find(v, "%s") then
-				for l, w in string.gmatch(v, "([-%w]+) (.+)") do
-					if fdrop == false or (fdrop == true and l ~= "-f" and l ~= "--format") then
-						table.insert(old, l)
-						w = string.gsub(w, '"', '')
-						table.insert(old, w)
-					end
+			local key, val = v:match("^(%S+)%s+(.+)$")
+			if key and val then
+				if not fdrop or (key ~= "-f" and key ~= "--format") then
+					table.insert(old, key)
+					val = val:gsub('^"(.*)"$', '%1')
+					table.insert(old, val)
 				end
 			else
-				table.insert(old, v)
+				if not fdrop or (not v:match("^%-f=") and not v:match("^%-%-format=")) then
+					table.insert(old, v)
+				end
 			end
 		end
 	end
@@ -296,22 +300,6 @@ local function is_domain_in_list(url, opt_key)
 	if not url or url == "" then return false end
 	local list = opts[opt_key] or ""
 	local opt_val = mp.get_opt(opt_key) or mp.get_opt(mp.get_script_name() .. "-" .. opt_key)
-	if opt_val and opt_val ~= "" then
-		list = list ~= "" and (list .. "," .. opt_val) or opt_val
-	end
-	for domain in list:gmatch("[^,%s]+") do
-		local escaped = domain:gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1")
-		if url:find(escaped) then
-			return true
-		end
-	end
-	return false
-end
-
-local function is_expand_excluded(url)
-	if not url or url == "" then return false end
-	local list = opts.exclude_expand or ""
-	local opt_val = mp.get_opt("exclude_expand") or mp.get_opt(mp.get_script_name() .. "-exclude_expand")
 	if opt_val and opt_val ~= "" then
 		list = list ~= "" and (list .. "," .. opt_val) or opt_val
 	end
@@ -512,7 +500,7 @@ DL = function()
 	if not enabled or not is_supported then
 		return
 	end
-	
+
 	local cleanPath = nextItem:match("^([^?#]+)")
 	if cleanPath then
 		cleanPath = cleanPath:lower()
@@ -570,7 +558,11 @@ DL = function()
 end
 
 mp.add_hook("on_unload", 50, function()
+	waiter:kill()
+	waits = 0
 	mp.abort_async_command(JsonDownloadHandle)
+	mp.abort_async_command(AudioDownloadHandle)
+	mp.abort_async_command(VideoDownloadHandle)
 	mp.unregister_event(listener)
 	mp.unregister_event(errorHandler)
 	caught = true
