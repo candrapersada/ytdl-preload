@@ -22,6 +22,7 @@ local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
 	format = mp.get_property("ytdl-format"),
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
+	clear_cache_on_exit = "false",
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://"
@@ -647,15 +648,25 @@ local function deletePreload(file)
 		file = file:gsub("%.NA%s?$", "")
 		_, file = utils.split_path(file)
 	end
-	if platform_is_windows then
-		local safeCache = cachePath:gsub("'", "''")
-		local safeFile = file:gsub("'", "''"):gsub("’", "’’")
-		local ps_command = "Get-ChildItem -LiteralPath '" .. safeCache .. "' -Filter '" .. safeFile .. ".*' -ErrorAction SilentlyContinue | Remove-Item -Force"
-		exec({"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_command})
-	else
-		local safeCache = cachePath:gsub('"', '\\"')
-		local safeFile = file:gsub('"', '\\"'):gsub("`", "\\`"):gsub("%$", "\\$")
-		os.execute('rm -f "' .. safeCache .. pathSep .. safeFile .. '"* >/dev/null 2>&1')
+
+	local entries = utils.readdir(cachePath, "files")
+	if entries then
+		local prefix = file .. "."
+		local prefixLen = #prefix
+		for _, entry in ipairs(entries) do
+			if entry:sub(1, prefixLen) == prefix then
+				os.remove(cachePath .. pathSep .. entry)
+			end
+		end
+	end
+end
+
+local function clearCacheDir()
+	local entries = utils.readdir(cachePath, "files")
+	if entries then
+		for _, entry in ipairs(entries) do
+			os.remove(cachePath .. pathSep .. entry)
+		end
 	end
 end
 
@@ -663,6 +674,13 @@ mp.register_event("shutdown", function()
 	mp.abort_async_command(AudioDownloadHandle)
 	mp.abort_async_command(VideoDownloadHandle)
 	mp.abort_async_command(JsonDownloadHandle)
+
+	local clear_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
+	if tostring(clear_opt) == "true" or tostring(clear_opt) == "yes" then
+		clearCacheDir()
+		return
+	end
+
 	local tempFile = cachePath .. pathSep .. "temp.files"
 	local ftd = io.open(tempFile, "r")
 	if ftd then
