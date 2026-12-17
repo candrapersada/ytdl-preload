@@ -23,7 +23,7 @@ local opts = {
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
 	exclude_expand = "",
 	exclude_preload = "",
-	url_patterns = "^https?://,^https?://"
+	url_patterns = "^https?://,^ftps?://"
 }
 local toggleFaults = ""
 for i = 1, 99 do
