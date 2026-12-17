@@ -1,3 +1,4 @@
+----------------------
 -- #example ytdl_preload.conf
 -- # make sure lines do not have trailing whitespace
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
