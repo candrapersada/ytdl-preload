@@ -3,17 +3,18 @@
 -- # make sure lines do not have trailing whitespace
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
 -- # at least on Windows, do not escape '\' in temp, just us a single one for each divider
-----------------------
+
 -- temp=C:\tmp\ytdl
 -- keep_faults=no
 -- ytdl_opt1=-N 5
 -- ytdl_opt2=--sub-langs en.*
 -- ytdl_opt#=etc
-----------------------
+
 local pathSep = package.config:sub(1, 1)
 local platform_is_windows = (pathSep == "\\")
 local nextIndex
 local caught = true
+local is_modifying_playlist = false
 local ytdl = ""
 local utils = require("mp.utils")
 local options = require("mp.options")
@@ -178,6 +179,7 @@ local function replace_playlist_entry(idx, url, load_opts)
 	if idx < 0 or idx >= count then
 		return
 	end
+	is_modifying_playlist = true
 	mp.command_native({
 		name = "loadfile",
 		url = url,
@@ -186,13 +188,14 @@ local function replace_playlist_entry(idx, url, load_opts)
 		options = load_opts or ""
 	})
 	mp.commandv("playlist-remove", idx + 1)
+	is_modifying_playlist = false
 end
 
-local function load_files(dtitle, fdestination)
+local function load_files(dtitle, fdestination, has_audio)
 	local audio = ""
-	if waits == -1 then
+	if has_audio then
 		audio = 'audio-file="' .. fdestination .. '.mka",'
-	elseif waits >= 40 then
+	elseif fAudio ~= "" then
 		print("---could not find mka after wait, audio may be missing---")
 	end
 	waiter:kill()
@@ -233,22 +236,31 @@ end
 
 waiter = mp.add_periodic_timer(0.25, function()
 	waits = waits + 1
-	if utils.file_info(destination .. ".mka") then
-		waits = -1
-	end
-	if waits == -1 or waits >= 40 then
-		load_files(title, destination)
+	local video_ready = utils.file_info(destination .. ".mkv") ~= nil
+	local audio_ready = (fAudio == "") or (utils.file_info(destination .. ".mka") ~= nil)
+
+	if video_ready and audio_ready then
+		load_files(title, destination, fAudio ~= "")
+	elseif waits >= 40 then
+		if video_ready then
+			load_files(title, destination, false)
+		else
+			print("---could not find mkv after wait, reverting to url---")
+			waiter:kill()
+			waits = 0
+			mp.unregister_event(errorHandler)
+			mp.abort_async_command(AudioDownloadHandle)
+			mp.abort_async_command(VideoDownloadHandle)
+			replace_playlist_entry(nextIndex, nextFile, "")
+			caught = true
+		end
 	end
 end, true)
 
 local function listener(event)
 	if not caught and event.prefix == mp.get_script_name() and string.find(event.text, "%[download%] Destination: ") and string.find(destination, cachePath, 1, true) then
 		mp.unregister_event(listener)
-		if fAudio == "" then
-			load_files(title, destination)
-		else
-			waiter:resume()
-		end
+		waiter:resume()
 		mp.register_event("log-message", errorHandler)
 	end
 end
@@ -374,7 +386,9 @@ local function download_files(success, result, error)
 		end
 		if keep == "false" then
 			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
+			is_modifying_playlist = true
 			mp.commandv("playlist-remove", nextIndex)
+			is_modifying_playlist = false
 		else
 			print("keeping faulty video (entry number: " .. (nextIndex + 1) .. ") as URL")
 		end
@@ -409,6 +423,7 @@ local function download_files(success, result, error)
 			local origin = base_url:match("^(https?://[^/]+)")
 			local insert_pos = nextIndex
 
+			is_modifying_playlist = true
 			for _, entry in ipairs(json.entries) do
 				local entry_url = entry.webpage_url or entry.url
 				if entry_url then
@@ -442,6 +457,7 @@ local function download_files(success, result, error)
 			end
 
 			mp.commandv("playlist-remove", insert_pos)
+			is_modifying_playlist = false
 			caught = true
 			DL()
 		else
@@ -458,7 +474,7 @@ local function download_files(success, result, error)
 		return
 	end
 
-	destination = string.match(req_dl.filename, "(.+)%.[%d%w]+") or req_dl.filename
+	destination = string.match(req_dl.filename, "(.+)%.[^%.]+$") or req_dl.filename
 	_, title = utils.split_path(destination)
 	cleanTitle = json.title or title
 	table.insert(filesToDelete, title)
@@ -516,6 +532,7 @@ local function download_files(success, result, error)
 end
 
 DL = function()
+	mp.unregister_event(errorHandler)
 	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
 	if currentEnabledOpt ~= lastEnabledOpt then
 		lastEnabledOpt = currentEnabledOpt
@@ -614,6 +631,7 @@ mp.add_hook("on_unload", 50, function()
 end)
 
 mp.observe_property("playlist-count", "number", function()
+	if is_modifying_playlist then return end
 	if skipInitial == true then
 		DL()
 	else
