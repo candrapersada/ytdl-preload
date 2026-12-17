@@ -195,18 +195,19 @@ end
 local function load_files(dtitle, fdestination, has_audio)
 	local audio = ""
 	if has_audio then
-		audio = 'audio-file="' .. fdestination .. '.mka",'
+		local audio_path = fdestination .. ".mka"
+		audio = "audio-file=%" .. #audio_path .. "%" .. audio_path .. ","
 	elseif fAudio ~= "" then
 		print("---could not find mka after wait, audio may be missing---")
 	end
 	waiter:kill()
 	waits = 0
 	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
-	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", ""):gsub('"', '\\"')
+	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", "")
 	if displayTitle == "" then
-		displayTitle = rawTitle:gsub('"', '\\"')
+		displayTitle = rawTitle
 	end
-	local opts_str = audio .. 'force-media-title="' .. displayTitle .. '",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=' .. dvID
+	local opts_str = audio .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
 	caught = true
 	title = ""
@@ -227,7 +228,7 @@ local function errorHandler(event)
 			local fallback_opts = ""
 			local active_ref = (savedReferer ~= "" and savedReferer) or autoReferer
 			if active_ref ~= "" then
-				fallback_opts = 'referrer="' .. active_ref:gsub('"', '\\"') .. '"'
+				fallback_opts = "referrer=%" .. #active_ref .. "%" .. active_ref
 			end
 			replace_playlist_entry(nextIndex, nextFile, fallback_opts)
 			caught = true
@@ -438,12 +439,11 @@ local function download_files(success, result, error)
 
 					local load_opts = {}
 					if entry.title and entry.title ~= "" then
-						local safe_title = entry.title:gsub('"', '\\"')
-						table.insert(load_opts, 'force-media-title="' .. safe_title .. '"')
+						table.insert(load_opts, "force-media-title=%" .. #entry.title .. "%" .. entry.title)
 					end
 					local active_ref = (savedReferer ~= "" and savedReferer) or autoReferer
 					if active_ref ~= "" then
-						table.insert(load_opts, 'referrer="' .. active_ref:gsub('"', '\\"') .. '"')
+						table.insert(load_opts, "referrer=%" .. #active_ref .. "%" .. active_ref)
 					end
 
 					mp.command_native({
