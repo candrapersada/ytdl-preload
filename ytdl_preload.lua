@@ -20,7 +20,7 @@ local utils = require("mp.utils")
 local options = require("mp.options")
 local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
-	format = mp.get_property("ytdl-format"),
+	format = "",
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
 	clear_cache_on_exit = "false",
 	exclude_expand = "",
@@ -606,9 +606,10 @@ DL = function()
 				getFormat = false
 			end
 		end
-		if getFormat and opts.format ~= nil and opts.format ~= "" then
+		local current_format = (opts.format ~= nil and opts.format ~= "") and opts.format or mp.get_property("ytdl-format")
+		if getFormat and current_format ~= nil and current_format ~= "" then
 			table.insert(args, "-f")
-			table.insert(args, opts.format)
+			table.insert(args, current_format)
 		end
 		JsonDownloadHandle = mp.command_native_async({
 			name = "subprocess",
