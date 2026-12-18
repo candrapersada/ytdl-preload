@@ -9,6 +9,7 @@
 -- clear_cache_on_exit=json
 -- clear_cache_on_startup=no
 -- max_duration=1800
+-- osd_notifications=yes
 -- ytdl_opt1=-N 5
 -- ytdl_opt2=--sub-langs en.*
 -- ytdl_opt#=etc
@@ -45,13 +46,21 @@ local opts = {
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
 	wait_timeout = 20, -- batas waktu tunggu dalam detik (default 20 detik)
-	max_duration = 1800 -- batas maksimal durasi video dalam detik untuk di-preload (default 1800 detik = 30 menit, 0 = tanpa batas)
+	max_duration = 1800, -- batas maksimal durasi video dalam detik untuk di-preload (default 1800 detik = 30 menit, 0 = tanpa batas)
+	osd_notifications = "true" -- tampilkan notifikasi OSD saat preload selesai atau gagal (yes/no)
 }
 local toggleFaults = ""
 for i = 1, 99 do
 	opts["ytdl_opt" .. i] = ""
 end
 options.read_options(opts, mp.get_script_name())
+
+local function notify_osd(msg_text, duration_sec)
+	local raw_osd = mp.get_opt(mp.get_script_name() .. "-osd_notifications") or opts.osd_notifications
+	if is_true(raw_osd) then
+		mp.osd_message(msg_text, duration_sec or 3)
+	end
+end
 
 if opts.temp == nil or opts.temp == "" then
 	opts.temp = platform_is_windows and "C:\\temp" or "/tmp"
@@ -76,6 +85,7 @@ local cachePath = mp.command_native({"expand-path", opts.temp})
 local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
 local chaptersByID = {}
 local filesToDelete = {}
+local watchedFiles = {}
 local AudioDownloadHandle = nil
 local VideoDownloadHandle = nil
 local JsonDownloadHandle = nil
@@ -201,6 +211,25 @@ local downloadFailed = false
 local downloadSession = 0
 local failedUrls = {}
 
+local function deletePreload(file, has_ext)
+	if not file or file == "" then return end
+	_, file = utils.split_path(file)
+	if has_ext then
+		file = file:gsub("%.[^%.]+$", "")
+	end
+
+	local entries = utils.readdir(cachePath, "files")
+	if entries then
+		local prefix = file .. "."
+		local prefixLen = #prefix
+		for _, entry in ipairs(entries) do
+			if entry:sub(1, prefixLen) == prefix then
+				os.remove(cachePath .. pathSep .. entry)
+			end
+		end
+	end
+end
+
 local function abort_downloads()
 	downloadSession = downloadSession + 1
 	if JsonDownloadHandle then
@@ -262,15 +291,25 @@ local function get_sub_files(base_destination)
 			local ext = entry:match("%.([^%.]+)$")
 			if ext and sub_exts[ext:lower()] then
 				local full_sub = dir .. entry
-				table.insert(subs, "%" .. #full_sub .. "%" .. full_sub)
+				table.insert(subs, "sub-file=%" .. #full_sub .. "%" .. full_sub)
 			end
 		end
 	end
 
 	if #subs > 0 then
-		return "sub-files=" .. table.concat(subs, platform_is_windows and ";" or ":") .. ","
+		return table.concat(subs, ",") .. ","
 	end
 	return ""
+end
+
+local function format_osd_title(raw_str)
+	if not raw_str or raw_str == "" then return "" end
+	local trimmed = raw_str:gsub("%s*%[[^%]]*%]$", "")
+	if trimmed == "" then trimmed = raw_str end
+	if #trimmed > 65 then
+		return trimmed:sub(1, 62) .. "..."
+	end
+	return trimmed
 end
 
 local function load_files(dtitle, fdestination, has_audio)
@@ -293,6 +332,9 @@ local function load_files(dtitle, fdestination, has_audio)
 	end
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
+
+	notify_osd("Preload selesai: " .. format_osd_title(displayTitle), 3)
+
 	nextIndex = nil
 	caught = true
 	title = ""
@@ -300,19 +342,33 @@ local function load_files(dtitle, fdestination, has_audio)
 	fAudio = ""
 end
 
-local function handle_download_failure()
+local function handle_download_failure(reason_msg)
 	if downloadFailed then return end
 	downloadFailed = true
 	if nextFile and nextFile ~= "" then
 		failedUrls[nextFile] = true
 	end
 	print("error while downloading, reverting to url")
+	local label = format_osd_title(cleanTitle ~= "" and cleanTitle or title)
+	local reason = reason_msg or "Gagal mengunduh"
+	if label ~= "" then
+		notify_osd("Preload gagal (" .. reason .. "): " .. label, 4)
+	else
+		notify_osd("Preload gagal (" .. reason .. "), beralih ke URL", 4)
+	end
+
 	waiter:kill()
 	waits = 0
 	abort_downloads()
+	if title ~= "" then
+		deletePreload(title, false)
+	end
 	replace_playlist_entry(nextIndex, nextFile, build_fallback_opts())
 	nextIndex = nil
 	caught = true
+	title = ""
+	cleanTitle = ""
+	fAudio = ""
 end
 
 local max_waits = math.max(1, math.floor((tonumber(opts.wait_timeout) or 20) / 0.25))
@@ -330,7 +386,7 @@ waiter = mp.add_periodic_timer(0.25, function()
 		load_files(title, destination, fAudio ~= "")
 	elseif waits >= max_waits then
 		print("---preload timeout reached, aborting and reverting to url---")
-		handle_download_failure()
+		handle_download_failure("Timeout")
 	end
 end, true)
 
@@ -341,6 +397,7 @@ mp.add_hook("on_preloaded", 10, function()
 		local _, loaded_file = utils.split_path(path)
 		local base_name = loaded_file:gsub("%.[^%.]+$", "")
 		if base_name ~= "" then
+			watchedFiles[base_name] = true
 			table.insert(filesToDelete, base_name)
 		end
 
@@ -455,6 +512,7 @@ local function download_files(_, result, _)
 			failedUrls[nextFile] = true
 		end
 		if result.stderr:lower():find("unsupported url") then
+			notify_osd("Preload gagal: URL tidak didukung", 4)
 			nextIndex = nil
 			caught = true
 			return
@@ -468,11 +526,13 @@ local function download_files(_, result, _)
 		end
 		if not is_true(keep) then
 			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
+			notify_osd("Preload gagal: video bermasalah dihapus dari playlist", 4)
 			is_modifying_playlist = true
 			mp.commandv("playlist-remove", nextIndex)
 			is_modifying_playlist = false
 		else
 			print("keeping faulty video (entry number: " .. (nextIndex + 1) .. ") as URL")
+			notify_osd("Preload gagal: mempertahankan URL asli", 4)
 		end
 		nextIndex = nil
 		caught = true
@@ -481,6 +541,7 @@ local function download_files(_, result, _)
 
 	if not json then
 		print("failed to parse yt-dlp json output")
+		notify_osd("Preload gagal: metadata tidak terbaca", 4)
 		if nextFile and nextFile ~= "" then
 			failedUrls[nextFile] = true
 		end
@@ -571,6 +632,7 @@ local function download_files(_, result, _)
 	local req_dl = json.requested_downloads and json.requested_downloads[1]
 	if not req_dl or not req_dl.filename or not req_dl.infojson_filename then
 		print("missing download metadata from yt-dlp")
+		notify_osd("Preload gagal: metadata unduhan kosong", 4)
 		if nextFile and nextFile ~= "" then
 			failedUrls[nextFile] = true
 		end
@@ -594,6 +656,7 @@ local function download_files(_, result, _)
 
 	if fVideo == "" then
 		print("no format_id returned by yt-dlp")
+		notify_osd("Preload gagal: format video tidak ditemukan", 4)
 		if nextFile and nextFile ~= "" then
 			failedUrls[nextFile] = true
 		end
@@ -629,7 +692,7 @@ local function download_files(_, result, _)
 				if currentSession ~= downloadSession then return end
 				AudioDownloadHandle = nil
 				if res and not res.killed_by_us and res.status ~= 0 then
-					handle_download_failure()
+					handle_download_failure("Audio error")
 				else
 					audioDone = true
 				end
@@ -657,7 +720,7 @@ local function download_files(_, result, _)
 		if currentSession ~= downloadSession then return end
 		VideoDownloadHandle = nil
 		if res and not res.killed_by_us and res.status ~= 0 then
-			handle_download_failure()
+			handle_download_failure("Video error")
 		else
 			videoDone = true
 		end
@@ -780,8 +843,14 @@ mp.add_hook("on_unload", 50, function()
 	waiter:kill()
 	waits = 0
 	abort_downloads()
+	if title ~= "" and not watchedFiles[title] then
+		deletePreload(title, false)
+	end
 	nextIndex = nil
 	caught = true
+	title = ""
+	cleanTitle = ""
+	fAudio = ""
 end)
 
 mp.observe_property("playlist-count", "number", function()
@@ -794,25 +863,6 @@ mp.observe_property("playlist-count", "number", function()
 end)
 
 mp.register_event("file-loaded", DL)
-
-local function deletePreload(file, has_ext)
-	if not file or file == "" then return end
-	_, file = utils.split_path(file)
-	if has_ext then
-		file = file:gsub("%.[^%.]+$", "")
-	end
-
-	local entries = utils.readdir(cachePath, "files")
-	if entries then
-		local prefix = file .. "."
-		local prefixLen = #prefix
-		for _, entry in ipairs(entries) do
-			if entry:sub(1, prefixLen) == prefix then
-				os.remove(cachePath .. pathSep .. entry)
-			end
-		end
-	end
-end
 
 local function clearCacheDir(mode)
 	local entries = utils.readdir(cachePath, "files")
@@ -831,6 +881,19 @@ end
 
 mp.register_event("shutdown", function()
 	abort_downloads()
+
+	-- Hapus cache video/audio/subtitle yang sempat ter-preload namun belum pernah ditonton
+	local all_entries = utils.readdir(cachePath, "files")
+	if all_entries then
+		for _, entry in ipairs(all_entries) do
+			local base = entry:gsub("%.[^%.]+$", "")
+			-- Tangani nama file ganda seperti judul [id].id.vtt atau judul [id].info.json
+			base = base:gsub("%.info$", ""):gsub("%.[a-zA-Z%-]+$", "")
+			if base ~= "" and entry ~= "temp.files" and not watchedFiles[base] then
+				os.remove(cachePath .. pathSep .. entry)
+			end
+		end
+	end
 
 	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
 	local clear_opt = tostring(raw_opt):lower()
