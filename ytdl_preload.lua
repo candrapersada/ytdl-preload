@@ -8,6 +8,7 @@
 -- keep_faults=no
 -- clear_cache_on_exit=json
 -- clear_cache_on_startup=no
+-- max_duration=1800
 -- ytdl_opt1=-N 5
 -- ytdl_opt2=--sub-langs en.*
 -- ytdl_opt#=etc
@@ -43,7 +44,8 @@ local opts = {
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
-	wait_timeout = 20 -- batas waktu tunggu dalam detik (default 20 detik)
+	wait_timeout = 20, -- batas waktu tunggu dalam detik (default 20 detik)
+	max_duration = 1800 -- batas maksimal durasi video dalam detik untuk di-preload (default 1800 detik = 30 menit, 0 = tanpa batas)
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -196,8 +198,11 @@ local autoRefererOrigin = ""
 local videoDone = false
 local audioDone = false
 local downloadFailed = false
+local downloadSession = 0
+local failedUrls = {}
 
 local function abort_downloads()
+	downloadSession = downloadSession + 1
 	if JsonDownloadHandle then
 		mp.abort_async_command(JsonDownloadHandle)
 		JsonDownloadHandle = nil
@@ -242,6 +247,32 @@ local function replace_playlist_entry(idx, url, load_opts)
 	is_modifying_playlist = false
 end
 
+local function get_sub_files(base_destination)
+	local dir, base_name = utils.split_path(base_destination)
+	local entries = utils.readdir(dir, "files")
+	if not entries then return "" end
+
+	local subs = {}
+	local sub_exts = { vtt = true, srt = true, ass = true, ssa = true, lrc = true }
+	local prefix = base_name .. "."
+	local prefix_len = #prefix
+
+	for _, entry in ipairs(entries) do
+		if entry:sub(1, prefix_len) == prefix then
+			local ext = entry:match("%.([^%.]+)$")
+			if ext and sub_exts[ext:lower()] then
+				local full_sub = dir .. entry
+				table.insert(subs, "%" .. #full_sub .. "%" .. full_sub)
+			end
+		end
+	end
+
+	if #subs > 0 then
+		return "sub-files=" .. table.concat(subs, platform_is_windows and ";" or ":") .. ","
+	end
+	return ""
+end
+
 local function load_files(dtitle, fdestination, has_audio)
 	local audio = ""
 	if has_audio then
@@ -250,6 +281,9 @@ local function load_files(dtitle, fdestination, has_audio)
 	elseif fAudio ~= "" then
 		print("---could not find mka after wait, audio may be missing---")
 	end
+
+	local subs = get_sub_files(fdestination)
+
 	waiter:kill()
 	waits = 0
 	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
@@ -257,7 +291,7 @@ local function load_files(dtitle, fdestination, has_audio)
 	if displayTitle == "" then
 		displayTitle = rawTitle
 	end
-	local opts_str = audio .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
+	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
 	nextIndex = nil
 	caught = true
@@ -269,6 +303,9 @@ end
 local function handle_download_failure()
 	if downloadFailed then return end
 	downloadFailed = true
+	if nextFile and nextFile ~= "" then
+		failedUrls[nextFile] = true
+	end
 	print("error while downloading, reverting to url")
 	waiter:kill()
 	waits = 0
@@ -301,6 +338,12 @@ end, true)
 mp.add_hook("on_preloaded", 10, function()
 	local path = mp.get_property("path") or ""
 	if string.find(path, cachePath, 1, true) then
+		local _, loaded_file = utils.split_path(path)
+		local base_name = loaded_file:gsub("%.[^%.]+$", "")
+		if base_name ~= "" then
+			table.insert(filesToDelete, base_name)
+		end
+
 		local id = mp.get_opt("ytdl_preload-id") or ""
 		local saved_chapters = chaptersByID[id]
 		if saved_chapters and next(saved_chapters) ~= nil then
@@ -408,6 +451,9 @@ local function download_files(_, result, _)
 
 	if result.stderr and result.stderr ~= "" and result.stderr:find("ERROR") then
 		print((result.stderr:gsub("%s+$", "")))
+		if nextFile and nextFile ~= "" then
+			failedUrls[nextFile] = true
+		end
 		if result.stderr:lower():find("unsupported url") then
 			nextIndex = nil
 			caught = true
@@ -435,6 +481,9 @@ local function download_files(_, result, _)
 
 	if not json then
 		print("failed to parse yt-dlp json output")
+		if nextFile and nextFile ~= "" then
+			failedUrls[nextFile] = true
+		end
 		nextIndex = nil
 		caught = true
 		return
@@ -508,9 +557,23 @@ local function download_files(_, result, _)
 		return
 	end
 
+	local max_dur = tonumber(opts.max_duration) or 0
+	if max_dur > 0 and json.duration and tonumber(json.duration) and tonumber(json.duration) > max_dur then
+		print(string.format("---skipping preload: video duration (%.0fs) exceeds max_duration (%ds)---", tonumber(json.duration), max_dur))
+		if nextFile and nextFile ~= "" then
+			failedUrls[nextFile] = true
+		end
+		nextIndex = nil
+		caught = true
+		return
+	end
+
 	local req_dl = json.requested_downloads and json.requested_downloads[1]
 	if not req_dl or not req_dl.filename or not req_dl.infojson_filename then
 		print("missing download metadata from yt-dlp")
+		if nextFile and nextFile ~= "" then
+			failedUrls[nextFile] = true
+		end
 		nextIndex = nil
 		caught = true
 		return
@@ -519,7 +582,6 @@ local function download_files(_, result, _)
 	destination = string.match(req_dl.filename, "(.+)%.[^%.]+$") or req_dl.filename
 	_, title = utils.split_path(destination)
 	cleanTitle = json.title or title
-	table.insert(filesToDelete, title)
 
 	dvID = json.id or tostring(os.time())
 	chaptersByID[dvID] = build_chapters(json)
@@ -532,10 +594,15 @@ local function download_files(_, result, _)
 
 	if fVideo == "" then
 		print("no format_id returned by yt-dlp")
+		if nextFile and nextFile ~= "" then
+			failedUrls[nextFile] = true
+		end
 		nextIndex = nil
 		caught = true
 		return
 	end
+
+	local currentSession = downloadSession
 
 	if fVideo:find("+", 1, true) then
 		fAudio = string.match(fVideo, "%+([^/]+)") or ""
@@ -559,6 +626,7 @@ local function download_files(_, result, _)
 				args = args,
 				playback_only = false
 			}, function(_, res, _)
+				if currentSession ~= downloadSession then return end
 				AudioDownloadHandle = nil
 				if res and not res.killed_by_us and res.status ~= 0 then
 					handle_download_failure()
@@ -573,6 +641,7 @@ local function download_files(_, result, _)
 		ytdl,
 		"--no-continue",
 		"-f", fVideo,
+		"--remux-video", "mkv",
 		restrictFilenames,
 		"--no-playlist",
 		"--no-part",
@@ -585,6 +654,7 @@ local function download_files(_, result, _)
 		args = args,
 		playback_only = false
 	}, function(_, res, _)
+		if currentSession ~= downloadSession then return end
 		VideoDownloadHandle = nil
 		if res and not res.killed_by_us and res.status ~= 0 then
 			handle_download_failure()
@@ -630,6 +700,10 @@ DL = function()
 		end
 	end
 	if not enabled or not is_supported then
+		return
+	end
+
+	if failedUrls[nextItem] then
 		return
 	end
 
@@ -684,13 +758,20 @@ DL = function()
 			table.insert(args, "-f")
 			table.insert(args, current_format)
 		end
+
+		downloadSession = downloadSession + 1
+		local currentSession = downloadSession
+
 		JsonDownloadHandle = mp.command_native_async({
 			name = "subprocess",
 			args = args,
 			capture_stdout = true,
 			capture_stderr = true,
 			playback_only = false
-		}, function(...) download_files(...) end)
+		}, function(...)
+			if currentSession ~= downloadSession then return end
+			download_files(...)
+		end)
 	end
 end
 
