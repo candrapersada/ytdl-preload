@@ -6,6 +6,8 @@
 
 -- temp=C:\tmp\ytdl
 -- keep_faults=no
+-- clear_cache_on_exit=json
+-- clear_cache_on_startup=no
 -- ytdl_opt1=-N 5
 -- ytdl_opt2=--sub-langs en.*
 -- ytdl_opt#=etc
@@ -37,6 +39,7 @@ local opts = {
 	format = "",
 	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
 	clear_cache_on_exit = "false",
+	clear_cache_on_startup = "false",
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
@@ -442,11 +445,11 @@ local function download_files(_, result, _)
 		return
 	end
 
-local currentExpandOpt = mp.get_opt("expand_playlist_preload")
-if currentExpandOpt ~= lastExpandOpt then
-	lastExpandOpt = currentExpandOpt
-	expandPlaylist = not is_false(currentExpandOpt)
-end
+	local currentExpandOpt = mp.get_opt("expand_playlist_preload")
+	if currentExpandOpt ~= lastExpandOpt then
+		lastExpandOpt = currentExpandOpt
+		expandPlaylist = not is_false(currentExpandOpt)
+	end
 
 	if json._type == "playlist" then
 		local check_url = json.webpage_url or nextFile or ""
@@ -589,11 +592,11 @@ end
 
 DL = function()
 	mp.unregister_event(errorHandler)
-    local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
-    if currentEnabledOpt ~= lastEnabledOpt then
-    	lastEnabledOpt = currentEnabledOpt
-    	enabled = not is_false(currentEnabledOpt)
-    end
+	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
+	if currentEnabledOpt ~= lastEnabledOpt then
+		lastEnabledOpt = currentEnabledOpt
+		enabled = not is_false(currentEnabledOpt)
+	end
 
 	local index = tonumber(mp.get_property("playlist-pos"))
 	local count = tonumber(mp.get_property("playlist-count"))
@@ -720,11 +723,17 @@ local function deletePreload(file, has_ext)
 	end
 end
 
-local function clearCacheDir()
+local function clearCacheDir(mode)
 	local entries = utils.readdir(cachePath, "files")
 	if entries then
 		for _, entry in ipairs(entries) do
-			os.remove(cachePath .. pathSep .. entry)
+			if mode == "json" then
+				if entry:lower():match("%.json$") then
+					os.remove(cachePath .. pathSep .. entry)
+				end
+			else
+				os.remove(cachePath .. pathSep .. entry)
+			end
 		end
 	end
 end
@@ -732,42 +741,60 @@ end
 mp.register_event("shutdown", function()
 	abort_downloads()
 
-	local clear_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
-	if is_true(clear_opt) then
-		clearCacheDir()
+	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
+	local clear_opt = tostring(raw_opt):lower()
+
+	if clear_opt == "all" or is_true(clear_opt) then
+		clearCacheDir("all")
 		return
+	elseif clear_opt == "json" then
+		clearCacheDir("json")
 	end
 
+	local should_delete_now = is_false(clear_opt)
 	local tempFile = cachePath .. pathSep .. "temp.files"
-	local ftd = io.open(tempFile, "r")
-	if ftd then
-		for line in ftd:lines() do
-			if line:find("%.NA%s?$") then
-				deletePreload(line, true)
+
+	if should_delete_now then
+		local ftd = io.open(tempFile, "r")
+		if ftd then
+			for line in ftd:lines() do
+				if line:find("%.NA%s?$") then
+					deletePreload(line, true)
+				end
 			end
+			ftd:close()
 		end
-		ftd:close()
 	end
-	ftd = io.open(tempFile, "a")
+
+	local ftd = io.open(tempFile, "a")
 	if ftd then
 		for _, v in pairs(filesToDelete) do
 			ftd:write(v .. "\n")
-			deletePreload(v, false)
+			if should_delete_now then
+				deletePreload(v, false)
+			end
 		end
 		ftd:close()
 	end
 end)
 
-local startupTempFile = cachePath .. pathSep .. "temp.files"
-local ftd = io.open(startupTempFile, "r")
-if ftd then
-	for line in ftd:lines() do
-		deletePreload(line, true)
-	end
-	ftd:close()
-	local clearFtd = io.open(startupTempFile, "w")
-	if clearFtd then
-		clearFtd:close()
+local startup_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_startup") or opts.clear_cache_on_startup
+if is_true(startup_opt) then
+	local startupTempFile = cachePath .. pathSep .. "temp.files"
+	local ftd = io.open(startupTempFile, "r")
+	if ftd then
+		for line in ftd:lines() do
+			local clean_line = line:gsub("%s+$", "")
+			if clean_line ~= "" then
+				local has_na = clean_line:find("%.NA$") ~= nil
+				deletePreload(clean_line, has_na)
+			end
+		end
+		ftd:close()
+		local clearFtd = io.open(startupTempFile, "w")
+		if clearFtd then
+			clearFtd:close()
+		end
 	end
 end
 
