@@ -37,7 +37,7 @@ local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
 	subdir = "ytdl",
 	format = "",
-	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
+	keep_faults = tostring(mp.get_opt(mp.get_script_name() .. "-keep_faults") or "false"),
 	clear_cache_on_exit = "false",
 	clear_cache_on_startup = "false",
 	exclude_expand = "",
@@ -47,7 +47,7 @@ local opts = {
 }
 local toggleFaults = ""
 for i = 1, 99 do
-	opts["ytdl_opt"..i] = ""
+	opts["ytdl_opt" .. i] = ""
 end
 options.read_options(opts, mp.get_script_name())
 
@@ -415,17 +415,18 @@ local function download_files(_, result, _)
 
 	local json = utils.parse_json(result.stdout or "")
 
-	if result.stderr ~= "" and result.stderr:find("ERROR") then
+	if result.stderr and result.stderr ~= "" and result.stderr:find("ERROR") then
 		print((result.stderr:gsub("%s+$", "")))
 		if result.stderr:lower():find("unsupported url") then
 			caught = true
 			return
 		end
 		local keep = opts.keep_faults
+		local opt_keep = mp.get_opt(mp.get_script_name() .. "-keep_faults")
 		if toggleFaults ~= "" then
 			keep = toggleFaults
-		elseif mp.get_opt("ytdl_preload_keep_faults") ~= nil then
-			keep = tostring(mp.get_opt("ytdl_preload_keep_faults"))
+		elseif opt_keep ~= nil then
+			keep = tostring(opt_keep)
 		end
 		if not is_true(keep) then
 			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
@@ -612,7 +613,7 @@ DL = function()
 			return
 		end
 	end
-	
+
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
 	local is_supported = false
 	if nextItem then
@@ -650,7 +651,6 @@ DL = function()
 		end
 		local args = {
 			ytdl,
-			"--print-to-file", "playlist:%(filename)s", cachePath .. pathSep .. "temp.files",
 			"--dump-single-json",
 			"--write-info-json",
 			"--write-subs",
@@ -659,7 +659,7 @@ DL = function()
 			restrictFilenames,
 			"--flat-playlist",
 			"--no-part",
-			"-o", cachePath .. pathSep .. "%(title)s.%(ext)s",
+			"-o", cachePath .. pathSep .. "%(title)s [%(id)s].%(ext)s",
 			nextFile
 		}
 		args = addOPTS(args, false)
@@ -743,38 +743,27 @@ mp.register_event("shutdown", function()
 
 	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
 	local clear_opt = tostring(raw_opt):lower()
+	local tempFile = cachePath .. pathSep .. "temp.files"
 
 	if clear_opt == "all" or is_true(clear_opt) then
 		clearCacheDir("all")
+		os.remove(tempFile)
 		return
 	elseif clear_opt == "json" then
 		clearCacheDir("json")
 	end
 
-	local should_delete_now = is_false(clear_opt)
-	local tempFile = cachePath .. pathSep .. "temp.files"
-
-	if should_delete_now then
-		local ftd = io.open(tempFile, "r")
+	local startup_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_startup") or opts.clear_cache_on_startup
+	if is_true(startup_opt) then
+		local ftd = io.open(tempFile, "a")
 		if ftd then
-			for line in ftd:lines() do
-				if line:find("%.NA%s?$") then
-					deletePreload(line, true)
-				end
+			for _, v in pairs(filesToDelete) do
+				ftd:write(v .. "\n")
 			end
 			ftd:close()
 		end
-	end
-
-	local ftd = io.open(tempFile, "a")
-	if ftd then
-		for _, v in pairs(filesToDelete) do
-			ftd:write(v .. "\n")
-			if should_delete_now then
-				deletePreload(v, false)
-			end
-		end
-		ftd:close()
+	elseif clear_opt == "json" then
+		os.remove(tempFile)
 	end
 end)
 
@@ -786,8 +775,7 @@ if is_true(startup_opt) then
 		for line in ftd:lines() do
 			local clean_line = line:gsub("%s+$", "")
 			if clean_line ~= "" then
-				local has_na = clean_line:find("%.NA$") ~= nil
-				deletePreload(clean_line, has_na)
+				deletePreload(clean_line, false)
 			end
 		end
 		ftd:close()
@@ -813,7 +801,7 @@ end)
 
 mp.add_key_binding("Ctrl+f", "toggle_keep_faults", function()
 	if toggleFaults == "" then
-		toggleFaults = tostring(mp.get_opt(mp.get_script_name() .. "_keep_faults") or opts.keep_faults)
+		toggleFaults = tostring(mp.get_opt(mp.get_script_name() .. "-keep_faults") or opts.keep_faults)
 	end
 	if is_true(toggleFaults) then
 		toggleFaults = "false"
