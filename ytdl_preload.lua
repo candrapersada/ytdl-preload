@@ -567,7 +567,6 @@ local function download_files(_, result, _)
 
 	local args = {
 		ytdl,
-		"--fixup", "never",
 		"--no-continue",
 		"-f", fVideo,
 		restrictFilenames,
