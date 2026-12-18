@@ -192,8 +192,10 @@ local waits = 0
 local waiter
 local nextFile = ""
 local autoReferer = ""
+local autoRefererOrigin = ""
 local videoDone = false
 local audioDone = false
+local downloadFailed = false
 
 local function abort_downloads()
 	if JsonDownloadHandle then
@@ -223,6 +225,7 @@ local function build_fallback_opts()
 end
 
 local function replace_playlist_entry(idx, url, load_opts)
+	if not idx then return end
 	local count = tonumber(mp.get_property("playlist-count")) or 0
 	if idx < 0 or idx >= count then
 		return
@@ -256,54 +259,41 @@ local function load_files(dtitle, fdestination, has_audio)
 	end
 	local opts_str = audio .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
+	nextIndex = nil
 	caught = true
 	title = ""
 	cleanTitle = ""
 	fAudio = ""
 end
 
-local function errorHandler(event)
-	if event.prefix == mp.get_script_name() then
-		if string.find(event.text, "fragment not found") or string.find(event.text, "Unable to download video") or string.find(event.text, "aria2c exited") or string.find(event.text, "ffmpeg exited") then
-			print("error while downloading, reverting to url")
-			mp.unregister_event(errorHandler)
-			waiter:kill()
-			waits = 0
-			skipInitial = false
-			abort_downloads()
-			replace_playlist_entry(nextIndex, nextFile, build_fallback_opts())
-			caught = true
-		end
-	end
+local function handle_download_failure()
+	if downloadFailed then return end
+	downloadFailed = true
+	print("error while downloading, reverting to url")
+	waiter:kill()
+	waits = 0
+	abort_downloads()
+	replace_playlist_entry(nextIndex, nextFile, build_fallback_opts())
+	nextIndex = nil
+	caught = true
 end
 
 local max_waits = math.max(1, math.floor((tonumber(opts.wait_timeout) or 20) / 0.25))
 
 waiter = mp.add_periodic_timer(0.25, function()
+	if downloadFailed then return end
 	waits = waits + 1
 	local video_file_exists = utils.file_info(destination .. ".mkv") ~= nil
 	local audio_file_exists = (fAudio == "") or (utils.file_info(destination .. ".mka") ~= nil)
 
-	-- Pastikan file ada DAN proses unduhan selesai (atau file mulai terisi jika streaming progresif)
 	local video_ready = video_file_exists and videoDone
 	local audio_ready = (fAudio == "") or (audio_file_exists and audioDone)
 
 	if video_ready and audio_ready then
-		mp.unregister_event(errorHandler)
 		load_files(title, destination, fAudio ~= "")
 	elseif waits >= max_waits then
-		mp.unregister_event(errorHandler)
-		if video_file_exists then
-			-- Jika timeout tercapai namun file video sudah mulai terunduh sebagian, tetap muat
-			load_files(title, destination, audio_file_exists and fAudio ~= "")
-		else
-			print("---could not find mkv after wait, reverting to url---")
-			waiter:kill()
-			waits = 0
-			abort_downloads()
-			replace_playlist_entry(nextIndex, nextFile, build_fallback_opts())
-			caught = true
-		end
+		print("---preload timeout reached, aborting and reverting to url---")
+		handle_download_failure()
 	end
 end, true)
 
@@ -336,11 +326,11 @@ local function addOPTS(old, fdrop)
 			if v:match("^%-%-referer") or v:match("[Rr]eferer:") then
 				has_referer = true
 			end
-			local key, val = v:match("^(%S+)%s+(.+)$")
+			local key, val = v:match("^(%S+)[=%s]+(.+)$")
 			if key and val then
 				if not fdrop or (key ~= "-f" and key ~= "--format") then
+					val = val:gsub('^"(.*)"$', '%1'):gsub("^'(.*)'$", "%1")
 					table.insert(old, key)
-					val = val:gsub('^"(.*)"$', '%1')
 					table.insert(old, val)
 				end
 			else
@@ -408,7 +398,8 @@ local function download_files(_, result, _)
 	end
 
 	local current_next = nextIndex and mp.get_property("playlist/" .. nextIndex .. "/filename")
-	if current_next ~= nextFile then
+	if not nextIndex or current_next ~= nextFile then
+		nextIndex = nil
 		caught = true
 		return
 	end
@@ -418,6 +409,7 @@ local function download_files(_, result, _)
 	if result.stderr and result.stderr ~= "" and result.stderr:find("ERROR") then
 		print((result.stderr:gsub("%s+$", "")))
 		if result.stderr:lower():find("unsupported url") then
+			nextIndex = nil
 			caught = true
 			return
 		end
@@ -436,12 +428,14 @@ local function download_files(_, result, _)
 		else
 			print("keeping faulty video (entry number: " .. (nextIndex + 1) .. ") as URL")
 		end
+		nextIndex = nil
 		caught = true
 		return
 	end
 
 	if not json then
 		print("failed to parse yt-dlp json output")
+		nextIndex = nil
 		caught = true
 		return
 	end
@@ -456,6 +450,7 @@ local function download_files(_, result, _)
 		local check_url = json.webpage_url or nextFile or ""
 		if not expandPlaylist or is_domain_in_list(check_url, "exclude_expand") then
 			print("playlist detected (or excluded domain). abort preload")
+			nextIndex = nil
 			caught = true
 			return
 		end
@@ -464,16 +459,16 @@ local function download_files(_, result, _)
 			print("playlist detected. expanding " .. #json.entries .. " entries")
 			local base_url = json.webpage_url or nextFile
 			autoReferer = base_url
-			local origin = base_url:match("^(https?://[^/]+)")
+			autoRefererOrigin = base_url:match("^(https?://[^/]+)") or ""
 			local insert_pos = nextIndex
 
 			is_modifying_playlist = true
 			for _, entry in ipairs(json.entries) do
 				local entry_url = entry.webpage_url or entry.url
 				if entry_url then
-					if not entry_url:find("://") and origin then
+					if not entry_url:find("://") and autoRefererOrigin ~= "" then
 						if entry_url:sub(1, 1) == "/" then
-							entry_url = origin .. entry_url
+							entry_url = autoRefererOrigin .. entry_url
 						else
 							entry_url = base_url:gsub("[^/]+$", "") .. entry_url
 						end
@@ -502,10 +497,12 @@ local function download_files(_, result, _)
 
 			mp.commandv("playlist-remove", insert_pos)
 			is_modifying_playlist = false
+			nextIndex = nil
 			caught = true
 			DL()
 		else
 			print("empty playlist detected. abort preload")
+			nextIndex = nil
 			caught = true
 		end
 		return
@@ -514,6 +511,7 @@ local function download_files(_, result, _)
 	local req_dl = json.requested_downloads and json.requested_downloads[1]
 	if not req_dl or not req_dl.filename or not req_dl.infojson_filename then
 		print("missing download metadata from yt-dlp")
+		nextIndex = nil
 		caught = true
 		return
 	end
@@ -530,9 +528,11 @@ local function download_files(_, result, _)
 	fAudio = ""
 	videoDone = false
 	audioDone = true
+	downloadFailed = false
 
 	if fVideo == "" then
 		print("no format_id returned by yt-dlp")
+		nextIndex = nil
 		caught = true
 		return
 	end
@@ -558,9 +558,13 @@ local function download_files(_, result, _)
 				name = "subprocess",
 				args = args,
 				playback_only = false
-			}, function()
+			}, function(_, res, _)
 				AudioDownloadHandle = nil
-				audioDone = true
+				if res and not res.killed_by_us and res.status ~= 0 then
+					handle_download_failure()
+				else
+					audioDone = true
+				end
 			end)
 		end
 	end
@@ -580,18 +584,20 @@ local function download_files(_, result, _)
 		name = "subprocess",
 		args = args,
 		playback_only = false
-	}, function()
+	}, function(_, res, _)
 		VideoDownloadHandle = nil
-		videoDone = true
+		if res and not res.killed_by_us and res.status ~= 0 then
+			handle_download_failure()
+		else
+			videoDone = true
+		end
 	end)
 
 	waits = 0
 	waiter:resume()
-	mp.register_event("log-message", errorHandler)
 end
 
 DL = function()
-	mp.unregister_event(errorHandler)
 	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
 	if currentEnabledOpt ~= lastEnabledOpt then
 		lastEnabledOpt = currentEnabledOpt
@@ -625,6 +631,11 @@ DL = function()
 	end
 	if not enabled or not is_supported then
 		return
+	end
+
+	if autoRefererOrigin ~= "" and not nextItem:find(autoRefererOrigin, 1, true) then
+		autoReferer = ""
+		autoRefererOrigin = ""
 	end
 
 	local cleanPath = nextItem:match("^([^?#]+)")
@@ -688,7 +699,7 @@ mp.add_hook("on_unload", 50, function()
 	waiter:kill()
 	waits = 0
 	abort_downloads()
-	mp.unregister_event(errorHandler)
+	nextIndex = nil
 	caught = true
 end)
 
