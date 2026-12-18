@@ -2,7 +2,7 @@
 -- #example ytdl_preload.conf
 -- # make sure lines do not have trailing whitespace
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
--- # at least on Windows, do not escape '\' in temp, just us a single one for each divider
+-- # at least on Windows, do not escape '\' in temp, just use a single one for each divider
 
 -- temp=C:\tmp\ytdl
 -- keep_faults=no
@@ -18,6 +18,13 @@ local is_modifying_playlist = false
 local ytdl = ""
 local utils = require("mp.utils")
 local options = require("mp.options")
+
+local function is_true(val)
+	if val == nil then return false end
+	local s = tostring(val):lower()
+	return s == "true" or s == "yes" or s == "1"
+end
+
 local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
 	format = "",
@@ -25,23 +32,24 @@ local opts = {
 	clear_cache_on_exit = "false",
 	exclude_expand = "",
 	exclude_preload = "",
-	url_patterns = "^https?://,^ftps?://"
+	url_patterns = "^https?://,^ftps?://",
+	wait_timeout = 20 -- batas waktu tunggu dalam detik (default 20 detik)
 }
 local toggleFaults = ""
 for i = 1, 99 do
 	opts["ytdl_opt"..i] = ""
 end
+options.read_options(opts, mp.get_script_name())
+
 if opts.temp == nil or opts.temp == "" then
 	opts.temp = platform_is_windows and "C:\\temp\\ytdl" or "/tmp/ytdl"
 else
-	opts.temp = opts.temp..pathSep.."ytdl"
+	opts.temp = opts.temp .. pathSep .. "ytdl"
 end
-
-options.read_options(opts, mp.get_script_name())
 
 local additionalOpts = {}
 for k, v in pairs(opts) do
-	if k:find("ytdl_opt%d+") and v ~= "" then
+	if k:match("^ytdl_opt%d+$") and v ~= "" then
 		additionalOpts[k] = v
 	end
 end
@@ -173,7 +181,6 @@ local waits = 0
 local waiter
 local nextFile = ""
 local autoReferer = ""
-local savedReferer = mp.get_property("referrer") or ""
 
 local function replace_playlist_entry(idx, url, load_opts)
 	local count = tonumber(mp.get_property("playlist-count")) or 0
@@ -225,16 +232,21 @@ local function errorHandler(event)
 			skipInitial = false
 			mp.abort_async_command(AudioDownloadHandle)
 			mp.abort_async_command(VideoDownloadHandle)
-			local fallback_opts = ""
-			local active_ref = (savedReferer ~= "" and savedReferer) or autoReferer
-			if active_ref ~= "" then
-				fallback_opts = "referrer=%" .. #active_ref .. "%" .. active_ref
+			local fallback_opts = {}
+			local active_ref = mp.get_property("referrer")
+			if not active_ref or active_ref == "" then
+				active_ref = autoReferer
 			end
-			replace_playlist_entry(nextIndex, nextFile, fallback_opts)
+			if active_ref and active_ref ~= "" then
+				table.insert(fallback_opts, "referrer=%" .. #active_ref .. "%" .. active_ref)
+			end
+			replace_playlist_entry(nextIndex, nextFile, table.concat(fallback_opts, ","))
 			caught = true
 		end
 	end
 end
+
+local max_waits = math.max(1, math.floor((tonumber(opts.wait_timeout) or 20) / 0.25))
 
 waiter = mp.add_periodic_timer(0.25, function()
 	waits = waits + 1
@@ -243,7 +255,7 @@ waiter = mp.add_periodic_timer(0.25, function()
 
 	if video_ready and audio_ready then
 		load_files(title, destination, fAudio ~= "")
-	elseif waits >= 40 then
+	elseif waits >= max_waits then
 		if video_ready then
 			load_files(title, destination, false)
 		else
@@ -313,15 +325,12 @@ local function addOPTS(old, fdrop)
 
 	if not has_referer then
 		local ref = mp.get_property("referrer")
-		if ref and ref ~= "" then
-			savedReferer = ref
-		else
+		if not ref or ref == "" then
 			local headers = mp.get_property_native("http-header-fields")
 			if headers and type(headers) == "table" then
 				for _, h in ipairs(headers) do
 					ref = h:match("^[Rr]eferer:%s*(.+)$")
 					if ref and ref ~= "" then
-						savedReferer = ref
 						break
 					end
 				end
@@ -329,9 +338,6 @@ local function addOPTS(old, fdrop)
 		end
 		if (not ref or ref == "") and autoReferer ~= "" then
 			ref = autoReferer
-		end
-		if (not ref or ref == "") and savedReferer ~= "" then
-			ref = savedReferer
 		end
 		if ref and ref ~= "" then
 			table.insert(old, "--referer")
@@ -372,6 +378,12 @@ local function download_files(success, result, error)
 		return
 	end
 
+	local current_next = nextIndex and mp.get_property("playlist/" .. nextIndex .. "/filename")
+	if current_next ~= nextFile then
+		caught = true
+		return
+	end
+
 	json = utils.parse_json(result.stdout or "")
 
 	if result.stderr ~= "" and result.stderr:find("ERROR") then
@@ -386,7 +398,7 @@ local function download_files(success, result, error)
 		elseif mp.get_opt("ytdl_preload_keep_faults") ~= nil then
 			keep = tostring(mp.get_opt("ytdl_preload_keep_faults"))
 		end
-		if keep == "false" then
+		if not is_true(keep) then
 			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
 			is_modifying_playlist = true
 			mp.commandv("playlist-remove", nextIndex)
@@ -441,8 +453,9 @@ local function download_files(success, result, error)
 					if entry.title and entry.title ~= "" then
 						table.insert(load_opts, "force-media-title=%" .. #entry.title .. "%" .. entry.title)
 					end
-					local active_ref = (savedReferer ~= "" and savedReferer) or autoReferer
-					if active_ref ~= "" then
+					local current_ref = mp.get_property("referrer") or ""
+					local active_ref = (current_ref ~= "" and current_ref) or autoReferer
+					if active_ref and active_ref ~= "" then
 						table.insert(load_opts, "referrer=%" .. #active_ref .. "%" .. active_ref)
 					end
 
@@ -546,10 +559,15 @@ DL = function()
 		return
 	end
 
+	local loop_playlist = mp.get_property("loop-playlist")
 	if index == count - 1 then
-		index = -1
+		if loop_playlist == "inf" or loop_playlist == "force" then
+			index = -1
+		else
+			return
+		end
 	end
-
+	
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
 	local is_supported = false
 	if nextItem then
@@ -622,6 +640,7 @@ DL = function()
 end
 
 mp.add_hook("on_unload", 50, function()
+	if is_modifying_playlist then return end
 	waiter:kill()
 	waits = 0
 	mp.abort_async_command(JsonDownloadHandle)
@@ -645,10 +664,8 @@ mp.register_event("file-loaded", DL)
 
 local function deletePreload(file)
 	if not file or file == "" then return end
-	if file:find("%.NA%s?$") then
-		file = file:gsub("%.NA%s?$", "")
-		_, file = utils.split_path(file)
-	end
+	_, file = utils.split_path(file)
+	file = file:gsub("%.[^%.]+$", "")
 
 	local entries = utils.readdir(cachePath, "files")
 	if entries then
@@ -677,7 +694,7 @@ mp.register_event("shutdown", function()
 	mp.abort_async_command(JsonDownloadHandle)
 
 	local clear_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
-	if tostring(clear_opt) == "true" or tostring(clear_opt) == "yes" then
+	if is_true(clear_opt) then
 		clearCacheDir()
 		return
 	end
@@ -732,7 +749,7 @@ mp.add_key_binding("Ctrl+f", "toggle_keep_faults", function()
 	if toggleFaults == "" then
 		toggleFaults = tostring(mp.get_opt(mp.get_script_name() .. "_keep_faults") or opts.keep_faults)
 	end
-	if toggleFaults == "true" then
+	if is_true(toggleFaults) then
 		toggleFaults = "false"
 	else
 		toggleFaults = "true"
