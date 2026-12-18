@@ -6,7 +6,7 @@ control with auto profiles:
 ```
 [ytdl_pl]
 profile-cond=...
-script-opts=enable_ytdl_preload=false,expand_playlist_preload=false,ytdl_preload_keep_faults=false,ytdl_preload_ytdl_opt1=-N 5
+script-opts=enable_ytdl_preload=no,expand_playlist_preload=false,ytdl_preload-clear_cache_on_exit=yes
 ```
 
 preloading can also be disabled with the default keybind `Y` or the script message `toggle_ytdl_preload`
