@@ -19,27 +19,20 @@ local ytdl = ""
 local utils = require("mp.utils")
 local options = require("mp.options")
 
-local function is_true(val)
-	if val == nil then return false end
-	local s = tostring(val):lower()
-	return s == "true" or s == "yes" or s == "1"
-end
-
 local opts = {
 	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
 	format = "",
-	keep_faults = tostring(mp.get_opt(mp.get_script_name().."_keep_faults") or "false"),
-	clear_cache_on_exit = "false",
+	keep_faults = false,
+	clear_cache_on_exit = false,
 	exclude_expand = "",
 	exclude_preload = "",
-	url_patterns = "^https?://,^ftps?://",
-	wait_timeout = 20 -- batas waktu tunggu dalam detik (default 20 detik)
+	url_patterns = "^https?://,^ftps?://"
 }
-local toggleFaults = ""
+
+local toggleFaults = nil
 for i = 1, 99 do
-	opts["ytdl_opt"..i] = ""
+	opts["ytdl_opt" .. i] = ""
 end
-options.read_options(opts, mp.get_script_name())
 
 if opts.temp == nil or opts.temp == "" then
 	opts.temp = platform_is_windows and "C:\\temp\\ytdl" or "/tmp/ytdl"
@@ -47,68 +40,24 @@ else
 	opts.temp = opts.temp .. pathSep .. "ytdl"
 end
 
+options.read_options(opts, mp.get_script_name())
+
 local additionalOpts = {}
 for k, v in pairs(opts) do
-	if k:match("^ytdl_opt%d+$") and v ~= "" then
+	if k:find("ytdl_opt%d+") and v ~= "" then
 		additionalOpts[k] = v
 	end
 end
-local cachePath = mp.command_native({"expand-path", opts.temp})
+local cachePath = mp.command_native({ "expand-path", opts.temp })
 
 local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
-local chapter_list = {}
 local json = {}
 local filesToDelete = {}
 local AudioDownloadHandle = {}
 local VideoDownloadHandle = {}
 local JsonDownloadHandle = {}
-local skipInitial = false
 
---from ytdl_hook
-local function time_to_secs(time_string)
-	local ret
-	local a, b, c = time_string:match("(%d+):(%d%d?):(%d%d)")
-	if a ~= nil then
-		ret = (a * 3600 + b * 60 + c)
-	else
-		a, b = time_string:match("(%d%d?):(%d%d)")
-		if a ~= nil then
-			ret = (a * 60 + b)
-		end
-	end
-	return ret
-end
-
-local function extract_chapters(data, video_length)
-	local ret = {}
-	for line in data:gmatch("[^\r\n]+") do
-		local time = time_to_secs(line)
-		if time and (time < video_length) then
-			table.insert(ret, { time = time, title = line })
-		end
-	end
-	table.sort(ret, function(a, b)
-		return a.time < b.time
-	end)
-	return ret
-end
-
-local function chapters()
-	if not json then return end
-	if json.chapters then
-		for i = 1, #json.chapters do
-			local chapter = json.chapters[i]
-			local title = chapter.title or ""
-			if title == "" then
-				title = string.format("Chapter %02d", i)
-			end
-			table.insert(chapter_list, { time = chapter.start_time, title = title })
-		end
-	elseif json.description ~= nil and json.duration ~= nil then
-		chapter_list = extract_chapters(json.description, json.duration)
-	end
-end
-
+-- from ytdl_hook
 local o = {
 	exclude = "",
 	try_ytdl_first = false,
@@ -157,7 +106,7 @@ local function findYTDLP()
 			break
 		else
 			msg.verbose("No youtube-dl found with path " .. path .. exesuf .. " in config directories")
-			local command = {path, "--version"}
+			local command = { path, "--version" }
 			local _, _, result, _ = exec(command)
 			if result.error_string == "init" then
 				msg.verbose("youtube-dl with path " .. path .. exesuf .. " not found in PATH or not enough permissions")
@@ -169,130 +118,138 @@ local function findYTDLP()
 		end
 	end
 end
---end ytdl_hook
+-- end ytdl_hook
 
 local title = ""
 local cleanTitle = ""
 local destination = ""
+local video_ext = "mkv"
+local audio_ext = "mka"
 local fVideo = ""
 local fAudio = ""
 local dvID = ""
-local waits = 0
-local waiter
 local nextFile = ""
 local autoReferer = ""
 
-local function replace_playlist_entry(idx, url, load_opts)
+local video_done = false
+local audio_done = false
+local download_failed = false
+
+-- Mencari indeks aktual URL jika posisi playlist bergeser saat unduhan berjalan
+local function resolve_target_index(expected_idx, target_url)
 	local count = tonumber(mp.get_property("playlist-count")) or 0
-	if idx < 0 or idx >= count then
+	if expected_idx and expected_idx >= 0 and expected_idx < count then
+		if mp.get_property("playlist/" .. expected_idx .. "/filename") == target_url then
+			return expected_idx
+		end
+	end
+	for i = 0, count - 1 do
+		if mp.get_property("playlist/" .. i .. "/filename") == target_url then
+			return i
+		end
+	end
+	return nil
+end
+
+local function replace_playlist_entry(idx, target_url, new_url, load_opts)
+	local actual_idx = resolve_target_index(idx, target_url)
+	if not actual_idx then
 		return
 	end
 	is_modifying_playlist = true
 	mp.command_native({
 		name = "loadfile",
-		url = url,
+		url = new_url,
 		flags = "insert-at",
-		index = idx,
+		index = actual_idx,
 		options = load_opts or ""
 	})
-	mp.commandv("playlist-remove", idx + 1)
+	mp.commandv("playlist-remove", actual_idx + 1)
 	is_modifying_playlist = false
 end
+
+local preloaded_info = {}
 
 local function load_files(dtitle, fdestination, has_audio)
 	local audio = ""
 	if has_audio then
-		local audio_path = fdestination .. ".mka"
+		local audio_path = fdestination .. "." .. audio_ext
 		audio = "audio-file=%" .. #audio_path .. "%" .. audio_path .. ","
 	elseif fAudio ~= "" then
-		print("---could not find mka after wait, audio may be missing---")
+		print("---could not find audio file after download, audio may be missing---")
 	end
-	waiter:kill()
-	waits = 0
+
 	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
 	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", "")
 	if displayTitle == "" then
 		displayTitle = rawTitle
 	end
+
+	local vid_path = fdestination .. "." .. video_ext
+	local active_ref = mp.get_property("referrer") or ""
+	if active_ref == "" and autoReferer ~= "" then
+		active_ref = autoReferer
+	end
+
+	if nextFile and nextFile ~= "" then
+		preloaded_info[vid_path] = {
+			url = nextFile,
+			referer = active_ref
+		}
+	end
+
 	local opts_str = audio .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
-	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
+	replace_playlist_entry(nextIndex, nextFile, vid_path, opts_str)
 	caught = true
 	title = ""
 	cleanTitle = ""
 	fAudio = ""
+	autoReferer = ""
 end
 
-local function errorHandler(event)
-	if event.prefix == mp.get_script_name() then
-		if string.find(event.text, "fragment not found") or string.find(event.text, "Unable to download video") or string.find(event.text, "aria2c exited") or string.find(event.text, "ffmpeg exited") then
-			print("error while downloading, reverting to url")
-			mp.unregister_event(errorHandler)
-			waiter:kill()
-			waits = 0
-			skipInitial = false
-			mp.abort_async_command(AudioDownloadHandle)
-			mp.abort_async_command(VideoDownloadHandle)
-			local fallback_opts = {}
-			local active_ref = mp.get_property("referrer")
-			if not active_ref or active_ref == "" then
-				active_ref = autoReferer
-			end
-			if active_ref and active_ref ~= "" then
-				table.insert(fallback_opts, "referrer=%" .. #active_ref .. "%" .. active_ref)
-			end
-			replace_playlist_entry(nextIndex, nextFile, table.concat(fallback_opts, ","))
-			caught = true
-		end
+local function revert_to_url()
+	if download_failed then return end
+	download_failed = true
+	print("error while downloading, reverting to url")
+	mp.abort_async_command(AudioDownloadHandle)
+	mp.abort_async_command(VideoDownloadHandle)
+	local fallback_opts = ""
+	if autoReferer ~= "" then
+		fallback_opts = "referrer=%" .. #autoReferer .. "%" .. autoReferer
+	end
+	replace_playlist_entry(nextIndex, nextFile, nextFile, fallback_opts)
+	caught = true
+	autoReferer = ""
+end
+
+local function check_all_done()
+	if download_failed or not video_done or not audio_done then
+		return
+	end
+	local has_audio = (fAudio ~= "") and (utils.file_info(destination .. "." .. audio_ext) ~= nil)
+	if utils.file_info(destination .. "." .. video_ext) ~= nil then
+		load_files(title, destination, has_audio)
+	else
+		revert_to_url()
 	end
 end
 
-local max_waits = math.max(1, math.floor((tonumber(opts.wait_timeout) or 20) / 0.25))
-
-waiter = mp.add_periodic_timer(0.25, function()
-	waits = waits + 1
-	local video_ready = utils.file_info(destination .. ".mkv") ~= nil
-	local audio_ready = (fAudio == "") or (utils.file_info(destination .. ".mka") ~= nil)
-
-	if video_ready and audio_ready then
-		load_files(title, destination, fAudio ~= "")
-	elseif waits >= max_waits then
-		if video_ready then
-			load_files(title, destination, false)
-		else
-			print("---could not find mkv after wait, reverting to url---")
-			waiter:kill()
-			waits = 0
-			mp.unregister_event(errorHandler)
-			mp.abort_async_command(AudioDownloadHandle)
-			mp.abort_async_command(VideoDownloadHandle)
-			replace_playlist_entry(nextIndex, nextFile, "")
-			caught = true
-		end
-	end
-end, true)
-
-local function listener(event)
-	if not caught and event.prefix == mp.get_script_name() and string.find(event.text, "%[download%] Destination: ") and string.find(destination, cachePath, 1, true) then
-		mp.unregister_event(listener)
-		waiter:resume()
-		mp.register_event("log-message", errorHandler)
-	end
-end
-
---from ytdl_hook
-mp.add_hook("on_preloaded", 10, function()
+mp.add_hook("on_load", 10, function()
 	local path = mp.get_property("path") or ""
-	if string.find(path, cachePath, 1, true) then
-		chapters()
-		if next(chapter_list) ~= nil then
-			mp.set_property_native("chapter-list", chapter_list)
-			mp.set_property_native("user-data/stucker/chapters", chapter_list)
-			chapter_list = {}
-			json = {}
+	local info = preloaded_info[path]
+	if info then
+		mp.set_property("user-data/ytdl_preload/url", info.url or "")
+		if info.referer and info.referer ~= "" then
+			mp.set_property("user-data/ytdl_preload/referer", info.referer)
+			mp.set_property("file-local-options/referrer", info.referer)
+		else
+			mp.del_property("user-data/ytdl_preload/referer")
 		end
+	else
+		mp.del_property("user-data/ytdl_preload/url")
+		mp.del_property("user-data/ytdl_preload/referer")
 	end
 end)
---end ytdl_hook
 
 local function addOPTS(old, fdrop)
 	local has_referer = false
@@ -375,11 +332,6 @@ end
 local function download_files(success, result, error)
 	if result.killed_by_us then
 		print("killed")
-		return
-	end
-
-	local current_next = nextIndex and mp.get_property("playlist/" .. nextIndex .. "/filename")
-	if current_next ~= nextFile then
 		caught = true
 		return
 	end
@@ -390,29 +342,34 @@ local function download_files(success, result, error)
 		print((result.stderr:gsub("%s+$", "")))
 		if result.stderr:lower():find("unsupported url") then
 			caught = true
+			autoReferer = ""
 			return
 		end
 		local keep = opts.keep_faults
-		if toggleFaults ~= "" then
+		if toggleFaults ~= nil then
 			keep = toggleFaults
 		elseif mp.get_opt("ytdl_preload_keep_faults") ~= nil then
-			keep = tostring(mp.get_opt("ytdl_preload_keep_faults"))
+			local opt_k = tostring(mp.get_opt("ytdl_preload_keep_faults")):lower()
+			keep = (opt_k == "true" or opt_k == "yes")
 		end
-		if not is_true(keep) then
-			print("removing faulty video (entry number: " .. (nextIndex + 1) .. ") from playlist")
+		local actual_idx = resolve_target_index(nextIndex, nextFile)
+		if not keep and actual_idx then
+			print("removing faulty video (entry number: " .. (actual_idx + 1) .. ") from playlist")
 			is_modifying_playlist = true
-			mp.commandv("playlist-remove", nextIndex)
+			mp.commandv("playlist-remove", actual_idx)
 			is_modifying_playlist = false
 		else
-			print("keeping faulty video (entry number: " .. (nextIndex + 1) .. ") as URL")
+			print("keeping faulty video as URL")
 		end
 		caught = true
+		autoReferer = ""
 		return
 	end
 
 	if not json then
 		print("failed to parse yt-dlp json output")
 		caught = true
+		autoReferer = ""
 		return
 	end
 
@@ -427,15 +384,17 @@ local function download_files(success, result, error)
 		if not expandPlaylist or is_domain_in_list(check_url, "exclude_expand") then
 			print("playlist detected (or excluded domain). abort preload")
 			caught = true
+			autoReferer = ""
 			return
 		end
 
-		if json.entries and #json.entries > 0 then
+		local actual_idx = resolve_target_index(nextIndex, nextFile)
+		if json.entries and #json.entries > 0 and actual_idx then
 			print("playlist detected. expanding " .. #json.entries .. " entries")
 			local base_url = json.webpage_url or nextFile
 			autoReferer = base_url
 			local origin = base_url:match("^(https?://[^/]+)")
-			local insert_pos = nextIndex
+			local insert_pos = actual_idx
 
 			is_modifying_playlist = true
 			for _, entry in ipairs(json.entries) do
@@ -453,10 +412,8 @@ local function download_files(success, result, error)
 					if entry.title and entry.title ~= "" then
 						table.insert(load_opts, "force-media-title=%" .. #entry.title .. "%" .. entry.title)
 					end
-					local current_ref = mp.get_property("referrer") or ""
-					local active_ref = (current_ref ~= "" and current_ref) or autoReferer
-					if active_ref and active_ref ~= "" then
-						table.insert(load_opts, "referrer=%" .. #active_ref .. "%" .. active_ref)
+					if autoReferer ~= "" then
+						table.insert(load_opts, "referrer=%" .. #autoReferer .. "%" .. autoReferer)
 					end
 
 					mp.command_native({
@@ -477,6 +434,7 @@ local function download_files(success, result, error)
 		else
 			print("empty playlist detected. abort preload")
 			caught = true
+			autoReferer = ""
 		end
 		return
 	end
@@ -485,6 +443,7 @@ local function download_files(success, result, error)
 	if not req_dl or not req_dl.filename or not req_dl.infojson_filename then
 		print("missing download metadata from yt-dlp")
 		caught = true
+		autoReferer = ""
 		return
 	end
 
@@ -497,32 +456,55 @@ local function download_files(success, result, error)
 	fVideo = json.format_id or ""
 	fAudio = ""
 
+	-- Deteksi ekstensi aktual video & audio dari metadata requested_formats
+	video_ext = req_dl.ext or json.ext or "mkv"
+	audio_ext = "mka"
+	if req_dl.requested_formats and #req_dl.requested_formats >= 2 then
+		video_ext = req_dl.requested_formats[1].ext or video_ext
+		audio_ext = req_dl.requested_formats[2].ext or audio_ext
+	end
+
 	if fVideo == "" then
 		print("no format_id returned by yt-dlp")
 		caught = true
+		autoReferer = ""
 		return
 	end
+
+	video_done = false
+	audio_done = true
+	download_failed = false
 
 	if fVideo:find("+", 1, true) then
 		fAudio = string.match(fVideo, "%+([^/]+)") or ""
 		fVideo = string.match(fVideo, "([^/+]+)%+") or fVideo
-		local args = {
-			ytdl,
-			"--no-continue",
-			"-q",
-			"-f", fAudio,
-			restrictFilenames,
-			"--no-playlist",
-			"--no-part",
-			"-o", cachePath .. pathSep .. title .. ".mka",
-			"--load-info-json", req_dl.infojson_filename
-		}
-		args = addOPTS(args, true)
-		AudioDownloadHandle = mp.command_native_async({
-			name = "subprocess",
-			args = args,
-			playback_only = false
-		}, function() end)
+		if fAudio ~= "" then
+			audio_done = false
+			local args = {
+				ytdl,
+				"--no-continue",
+				"-q",
+				"-f", fAudio,
+				"--no-playlist",
+				"-o", destination .. "." .. audio_ext,
+				"--load-info-json", req_dl.infojson_filename
+			}
+			args = addOPTS(args, true)
+			AudioDownloadHandle = mp.command_native_async({
+				name = "subprocess",
+				args = args,
+				capture_stderr = true,
+				playback_only = false
+			}, function(dl_success, dl_result)
+				if dl_result.killed_by_us then return end
+				if not dl_success or dl_result.status ~= 0 then
+					revert_to_url()
+				else
+					audio_done = true
+					check_all_done()
+				end
+			end)
+		end
 	end
 
 	local args = {
@@ -530,23 +512,28 @@ local function download_files(success, result, error)
 		"--fixup", "never",
 		"--no-continue",
 		"-f", fVideo,
-		restrictFilenames,
 		"--no-playlist",
-		"--no-part",
-		"-o", cachePath .. pathSep .. title .. ".mkv",
+		"-o", destination .. "." .. video_ext,
 		"--load-info-json", req_dl.infojson_filename
 	}
 	args = addOPTS(args, true)
 	VideoDownloadHandle = mp.command_native_async({
 		name = "subprocess",
 		args = args,
+		capture_stderr = true,
 		playback_only = false
-	}, function() end)
-	mp.register_event("log-message", listener)
+	}, function(dl_success, dl_result)
+		if dl_result.killed_by_us then return end
+		if not dl_success or dl_result.status ~= 0 then
+			revert_to_url()
+		else
+			video_done = true
+			check_all_done()
+		end
+	end)
 end
 
 DL = function()
-	mp.unregister_event(errorHandler)
 	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
 	if currentEnabledOpt ~= lastEnabledOpt then
 		lastEnabledOpt = currentEnabledOpt
@@ -559,15 +546,10 @@ DL = function()
 		return
 	end
 
-	local loop_playlist = mp.get_property("loop-playlist")
 	if index == count - 1 then
-		if loop_playlist == "inf" or loop_playlist == "force" then
-			index = -1
-		else
-			return
-		end
+		index = -1
 	end
-	
+
 	local nextItem = mp.get_property("playlist/" .. (index + 1) .. "/filename")
 	local is_supported = false
 	if nextItem then
@@ -599,7 +581,6 @@ DL = function()
 	nextFile = nextItem
 	if nextFile and caught then
 		caught = false
-		mp.enable_messages("info")
 		if ytdl == "" then
 			findYTDLP()
 		end
@@ -639,24 +620,10 @@ DL = function()
 	end
 end
 
-mp.add_hook("on_unload", 50, function()
+mp.observe_property("playlist-count", "number", function(_, count)
 	if is_modifying_playlist then return end
-	waiter:kill()
-	waits = 0
-	mp.abort_async_command(JsonDownloadHandle)
-	mp.abort_async_command(AudioDownloadHandle)
-	mp.abort_async_command(VideoDownloadHandle)
-	mp.unregister_event(listener)
-	mp.unregister_event(errorHandler)
-	caught = true
-end)
-
-mp.observe_property("playlist-count", "number", function()
-	if is_modifying_playlist then return end
-	if skipInitial == true then
+	if count and count > 1 then
 		DL()
-	else
-		skipInitial = true
 	end
 end)
 
@@ -664,8 +631,10 @@ mp.register_event("file-loaded", DL)
 
 local function deletePreload(file)
 	if not file or file == "" then return end
-	_, file = utils.split_path(file)
-	file = file:gsub("%.[^%.]+$", "")
+	if file:find("%.NA%s?$") then
+		file = file:gsub("%.NA%s?$", "")
+		_, file = utils.split_path(file)
+	end
 
 	local entries = utils.readdir(cachePath, "files")
 	if entries then
@@ -693,8 +662,12 @@ mp.register_event("shutdown", function()
 	mp.abort_async_command(VideoDownloadHandle)
 	mp.abort_async_command(JsonDownloadHandle)
 
-	local clear_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
-	if is_true(clear_opt) then
+	local clear_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit")
+	local should_clear = opts.clear_cache_on_exit
+	if clear_opt ~= nil then
+		should_clear = (tostring(clear_opt):lower() == "true" or tostring(clear_opt):lower() == "yes")
+	end
+	if should_clear then
 		clearCacheDir()
 		return
 	end
@@ -703,19 +676,21 @@ mp.register_event("shutdown", function()
 	local ftd = io.open(tempFile, "r")
 	if ftd then
 		for line in ftd:lines() do
-			if line:find("%.NA%s?$") then
-				deletePreload(line)
+			local base = line:gsub("%.[^%.]+$", "")
+			local _, name = utils.split_path(base)
+			if name and name ~= "" then
+				deletePreload(name)
 			end
 		end
 		ftd:close()
-	end
-	ftd = io.open(tempFile, "a")
-	if ftd then
-		for _, v in pairs(filesToDelete) do
-			ftd:write(v .. "\n")
-			deletePreload(v)
+		local clearFtd = io.open(tempFile, "w")
+		if clearFtd then
+			clearFtd:close()
 		end
-		ftd:close()
+	end
+
+	for _, v in pairs(filesToDelete) do
+		deletePreload(v)
 	end
 end)
 
@@ -723,7 +698,11 @@ local startupTempFile = cachePath .. pathSep .. "temp.files"
 local ftd = io.open(startupTempFile, "r")
 if ftd then
 	for line in ftd:lines() do
-		deletePreload(line)
+		local base = line:gsub("%.[^%.]+$", "")
+		local _, name = utils.split_path(base)
+		if name and name ~= "" then
+			deletePreload(name)
+		end
 	end
 	ftd:close()
 	local clearFtd = io.open(startupTempFile, "w")
@@ -746,13 +725,9 @@ mp.add_key_binding("Alt+y", "toggle_expand_playlist", function()
 end)
 
 mp.add_key_binding("Ctrl+f", "toggle_keep_faults", function()
-	if toggleFaults == "" then
-		toggleFaults = tostring(mp.get_opt(mp.get_script_name() .. "_keep_faults") or opts.keep_faults)
+	if toggleFaults == nil then
+		toggleFaults = opts.keep_faults
 	end
-	if is_true(toggleFaults) then
-		toggleFaults = "false"
-	else
-		toggleFaults = "true"
-	end
+	toggleFaults = not toggleFaults
 	mp.osd_message("keep_faults=" .. tostring(toggleFaults))
 end)
