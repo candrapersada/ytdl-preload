@@ -27,7 +27,7 @@
 -- # ytdl-format=bv[language^=ja]+bv[language^=id]+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]/bv+ba[language^=id]/bv*+ba[format_id!*=drc]/bv*+ba/b
 -- # alang=ja,jpn,id,ind,en,eng
 -- # vlang=ja,jpn,id,ind,en,eng
--- # slang=id,ind,en,eng,ja,jpn
+-- # slang=id,ind,en,eng,ja,ja
 
 local pathSep = package.config:sub(1, 1)
 local platform_is_windows = (pathSep == "\\")
@@ -60,7 +60,7 @@ local opts = {
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
-	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds)
+	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds, 0 = unlimited)
 	max_duration = 1800, -- maximum video duration in seconds to preload (default 1800 seconds = 30 minutes, 0 = unlimited)
 	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
 	single_download = "false" -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no)
@@ -226,6 +226,7 @@ local audioDone = false
 local downloadFailed = false
 local downloadSession = 0
 local failedUrls = {}
+local activePreloadBase = ""
 
 local function deletePreload(file, has_ext)
 	if not file or file == "" then return end
@@ -248,6 +249,10 @@ end
 
 local function abort_downloads()
 	downloadSession = downloadSession + 1
+	if waiter then
+		waiter:kill()
+	end
+	waits = 0
 	if JsonDownloadHandle then
 		mp.abort_async_command(JsonDownloadHandle)
 		JsonDownloadHandle = nil
@@ -380,7 +385,9 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 
 	local subs = get_sub_files(fdestination)
 
-	waiter:kill()
+	if waiter then
+		waiter:kill()
+	end
 	waits = 0
 	local rawTitle = (cleanTitle ~= "" and cleanTitle or dtitle)
 	local displayTitle = rawTitle:gsub("%s*%[[^%]]*%]$", "")
@@ -401,6 +408,7 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	title = ""
 	cleanTitle = ""
 	fAudio = ""
+	activePreloadBase = ""
 end
 
 local function handle_download_failure(reason_msg)
@@ -418,11 +426,12 @@ local function handle_download_failure(reason_msg)
 		notify_osd("Preload failed (" .. reason .. "), falling back to URL", 4)
 	end
 
-	waiter:kill()
-	waits = 0
 	abort_downloads()
 	if title ~= "" then
 		deletePreload(title, false)
+	end
+	if dvID ~= "" then
+		chaptersByID[dvID] = nil
 	end
 	replace_playlist_entry(nextIndex, nextFile, build_fallback_opts())
 	nextIndex = nil
@@ -430,12 +439,19 @@ local function handle_download_failure(reason_msg)
 	title = ""
 	cleanTitle = ""
 	fAudio = ""
+	activePreloadBase = ""
 end
 
-local max_waits = math.max(1, math.floor((tonumber(opts.wait_timeout) or 30) / 0.25))
+local parsed_timeout = tonumber(opts.wait_timeout)
+local max_waits = (parsed_timeout == nil) and (30 / 0.25) or ((parsed_timeout <= 0) and 0 or math.max(1, math.floor(parsed_timeout / 0.25)))
 
 waiter = mp.add_periodic_timer(0.25, function()
 	if downloadFailed then return end
+	if destination == "" then
+		waiter:kill()
+		waits = 0
+		return
+	end
 	waits = waits + 1
 	local video_file_exists = utils.file_info(destination .. ".mkv") ~= nil
 	local audio_file_exists = (fAudio == "") or (utils.file_info(destination .. ".mka") ~= nil)
@@ -445,7 +461,7 @@ waiter = mp.add_periodic_timer(0.25, function()
 
 	if video_ready and audio_ready then
 		load_files(title, destination, fAudio ~= "", false)
-	elseif waits >= max_waits then
+	elseif max_waits > 0 and waits >= max_waits then
 		print("---preload timeout reached, aborting and reverting to url---")
 		handle_download_failure("Timeout")
 	end
@@ -473,6 +489,41 @@ mp.add_hook("on_preloaded", 10, function()
 end)
 --end ytdl_hook
 
+local function split_cli_args(str)
+	local args = {}
+	local i = 1
+	local len = #str
+	while i <= len do
+		while i <= len and str:sub(i, i):match("%s") do
+			i = i + 1
+		end
+		if i > len then break end
+		local buf = {}
+		local quote = nil
+		while i <= len do
+			local c = str:sub(i, i)
+			if quote then
+				if c == quote then
+					quote = nil
+				else
+					table.insert(buf, c)
+				end
+			else
+				if c == '"' or c == "'" then
+					quote = c
+				elseif c:match("%s") then
+					break
+				else
+					table.insert(buf, c)
+				end
+			end
+			i = i + 1
+		end
+		table.insert(args, table.concat(buf))
+	end
+	return args
+end
+
 local function addOPTS(old, fdrop)
 	local has_referer = false
 	for i = 1, 99 do
@@ -487,16 +538,24 @@ local function addOPTS(old, fdrop)
 			if v:match("^%-%-referer") or v:match("[Rr]eferer:") then
 				has_referer = true
 			end
-			local key, val = v:match("^(%S+)[=%s]+(.+)$")
-			if key and val then
-				if not fdrop or (key ~= "-f" and key ~= "--format") then
-					val = val:gsub('^"(.*)"$', '%1'):gsub("^'(.*)'$", "%1")
-					table.insert(old, key)
-					table.insert(old, val)
+			local eq_key, eq_val = v:match("^(%-%-?[^=%s]+)=(.+)$")
+			if eq_key and eq_val then
+				if not fdrop or (eq_key ~= "-f" and eq_key ~= "--format") then
+					eq_val = eq_val:gsub('^"(.*)"$', '%1'):gsub("^'(.*)'$", "%1")
+					table.insert(old, eq_key)
+					table.insert(old, eq_val)
 				end
 			else
-				if not fdrop or (not v:match("^%-f=") and not v:match("^%-%-format=")) then
-					table.insert(old, v)
+				local tokens = split_cli_args(v)
+				local skip_next = false
+				for idx, tok in ipairs(tokens) do
+					if skip_next then
+						skip_next = false
+					elseif fdrop and (tok == "-f" or tok == "--format") then
+						skip_next = true
+					elseif not fdrop or (not tok:match("^%-f=") and not tok:match("^%-%-format=")) then
+						table.insert(old, tok)
+					end
 				end
 			end
 		end
@@ -550,6 +609,15 @@ local expandPlaylist = not is_false(lastExpandOpt)
 
 local DL
 
+local function extract_host(url)
+	if not url or url == "" then return "" end
+	local host = url:match("^[%a][%w%+%-%.]*://([^/:?#]+)")
+	if not host then
+		host = url:match("^([^/:?#]+)")
+	end
+	return (host or ""):lower()
+end
+
 local function is_domain_in_list(url, opt_key)
 	if not url or url == "" then return false end
 	local list = opts[opt_key] or ""
@@ -557,10 +625,13 @@ local function is_domain_in_list(url, opt_key)
 	if opt_val and opt_val ~= "" then
 		list = list ~= "" and (list .. "," .. opt_val) or opt_val
 	end
+	local host = extract_host(url)
 	for domain in list:gmatch("[^,%s]+") do
-		local escaped = domain:gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1")
-		if url:find(escaped) then
-			return true
+		local clean_dom = domain:lower():gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
+		if clean_dom ~= "" then
+			if host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom) then
+				return true
+			end
 		end
 	end
 	return false
@@ -719,6 +790,7 @@ local function download_files(_, result, _)
 
 	destination = string.match(req_dl.filename, "(.+)%.[^%.]+$") or req_dl.filename
 	_, title = utils.split_path(destination)
+	activePreloadBase = title
 	cleanTitle = json.title or title
 	dvID = json.id or tostring(os.time())
 	chaptersByID[dvID] = build_chapters(json)
@@ -834,7 +906,6 @@ local function download_files(_, result, _)
 			"--no-continue",
 			"--force-overwrites",
 			"-f", fVideo,
-			"--merge-output-format", "mkv",
 			"--remux-video", "mkv",
 			restrictFilenames,
 			"--no-playlist",
@@ -1001,17 +1072,29 @@ end
 
 mp.add_hook("on_unload", 50, function()
 	if is_modifying_playlist then return end
-	waiter:kill()
-	waits = 0
+	local unloading_path = mp.get_property("path") or ""
+	local _, unloading_file = utils.split_path(unloading_path)
+	local unloading_base = unloading_file:gsub("%.[^%.]+$", "")
+
+	-- Only abort/delete if the active preload is NOT for the currently playing/transitioning file
+	if activePreloadBase ~= "" and unloading_base == activePreloadBase then
+		return
+	end
+
 	abort_downloads()
 	if title ~= "" and not videoDone and not watchedFiles[title] then
 		deletePreload(title, false)
+	end
+	if dvID ~= "" and not videoDone then
+		chaptersByID[dvID] = nil
 	end
 	nextIndex = nil
 	caught = true
 	title = ""
 	cleanTitle = ""
+	destination = ""
 	fAudio = ""
+	activePreloadBase = ""
 end)
 
 mp.observe_property("playlist-count", "number", function()
@@ -1042,6 +1125,10 @@ end
 
 mp.register_event("shutdown", function()
 	abort_downloads()
+
+	if title ~= "" and not videoDone then
+		deletePreload(title, false)
+	end
 
 	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
 	local clear_opt = tostring(raw_opt):lower()
@@ -1100,6 +1187,7 @@ end
 mp.add_key_binding("Y", "toggle_ytdl_preload", function()
 	enabled = not enabled
 	if enabled == true then
+		failedUrls = {}
 		DL()
 	end
 	mp.osd_message("enable_ytdl_preload=" .. tostring(enabled))
