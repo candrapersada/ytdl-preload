@@ -502,6 +502,21 @@ local function addOPTS(old, fdrop)
 		end
 	end
 
+	local raw_opts = mp.get_property_native("ytdl-raw-options")
+	if raw_opts and type(raw_opts) == "table" then
+		for k, v in pairs(raw_opts) do
+			if k ~= "" then
+				if k == "referer" or (k:match("^add%-headers?") and tostring(v):match("[Rr]eferer:")) then
+					has_referer = true
+				end
+				table.insert(old, "--" .. k)
+				if v ~= "" then
+					table.insert(old, v)
+				end
+			end
+		end
+	end
+
 	if not has_referer then
 		local ref = mp.get_property("referrer")
 		if not ref or ref == "" then
@@ -521,18 +536,6 @@ local function addOPTS(old, fdrop)
 		if ref and ref ~= "" then
 			table.insert(old, "--referer")
 			table.insert(old, ref)
-		end
-	end
-
-	local raw_opts = mp.get_property_native("ytdl-raw-options")
-	if raw_opts and type(raw_opts) == "table" then
-		for k, v in pairs(raw_opts) do
-			if k ~= "" then
-				table.insert(old, "--" .. k)
-				if v ~= "" then
-					table.insert(old, v)
-				end
-			end
 		end
 	end
 
