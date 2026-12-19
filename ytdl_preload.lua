@@ -524,6 +524,18 @@ local function addOPTS(old, fdrop)
 		end
 	end
 
+	local raw_opts = mp.get_property_native("ytdl-raw-options")
+	if raw_opts and type(raw_opts) == "table" then
+		for k, v in pairs(raw_opts) do
+			if k ~= "" then
+				table.insert(old, "--" .. k)
+				if v ~= "" then
+					table.insert(old, v)
+				end
+			end
+		end
+	end
+
 	return old
 end
 
@@ -819,6 +831,7 @@ local function download_files(_, result, _)
 			"--no-continue",
 			"--force-overwrites",
 			"-f", fVideo,
+			"--merge-output-format", "mkv",
 			"--remux-video", "mkv",
 			restrictFilenames,
 			"--no-playlist",
