@@ -4,15 +4,30 @@
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
 -- # at least on Windows, do not escape '\' in temp, just use a single one for each divider
 
--- temp=C:\tmp\ytdl
+-- temp=D:\ytdl
+-- subdir=
 -- keep_faults=no
--- clear_cache_on_exit=json
+-- clear_cache_on_exit=no
 -- clear_cache_on_startup=no
+-- single_download=no
+-- exclude_expand=
+-- exclude_preload=
+-- url_patterns=^https?://,^ftps?://
+-- wait_timeout=45
 -- max_duration=1800
 -- osd_notifications=yes
--- ytdl_opt1=-N 5
--- ytdl_opt2=--sub-langs en.*
+-- ytdl_opt1=--audio-multistreams
+-- ytdl_opt2=--video-multistreams
+-- ytdl_opt3=-N 5
+-- ytdl_opt4=--postprocessor-args "Merger:-disposition:v:1 0 -disposition:a:1 0"
+-- ytdl_opt5=--sub-langs en.*,id.*,ja.*
 -- ytdl_opt#=etc
+
+-- #example mpv.conf (optional format & language preferences)
+-- # ytdl-format=bv[language^=ja]+bv[language^=id]+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]/bv+ba[language^=id]/bv*+ba[format_id!*=drc]/bv*+ba/b
+-- # alang=ja,jpn,id,ind,en,eng
+-- # vlang=ja,jpn,id,ind,en,eng
+-- # slang=id,ind,en,eng,ja,jpn
 
 local pathSep = package.config:sub(1, 1)
 local platform_is_windows = (pathSep == "\\")
@@ -45,9 +60,10 @@ local opts = {
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
-	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds for multistream support)
+	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds)
 	max_duration = 1800, -- maximum video duration in seconds to preload (default 1800 seconds = 30 minutes, 0 = unlimited)
-	osd_notifications = "true" -- show OSD notifications when preload finishes or fails (yes/no)
+	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
+	single_download = "false" -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no)
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -312,7 +328,48 @@ local function format_osd_title(raw_str)
 	return trimmed
 end
 
-local function load_files(dtitle, fdestination, has_audio)
+local function extract_video_id(url)
+	if not url or url == "" then return nil end
+	local id = url:match("[?&]v=([a-zA-Z0-9_%-]+)")
+		or url:match("youtu%.be/([a-zA-Z0-9_%-]+)")
+		or url:match("/shorts/([a-zA-Z0-9_%-]+)")
+		or url:match("/embed/([a-zA-Z0-9_%-]+)")
+	return id
+end
+
+local function find_cached_media(target_title, video_id)
+	local entries = utils.readdir(cachePath, "files")
+	if not entries then return nil, false end
+
+	if target_title and target_title ~= "" then
+		local mkv_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mkv")
+		if mkv_info and mkv_info.size and mkv_info.size > 0 then
+			local mka_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mka")
+			local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
+			return target_title, has_mka
+		end
+	end
+
+	if video_id and video_id ~= "" then
+		local suffix = "[" .. video_id .. "].mkv"
+		local suffix_len = #suffix
+		for _, entry in ipairs(entries) do
+			if #entry > suffix_len and entry:sub(-suffix_len) == suffix then
+				local base = entry:gsub("%.mkv$", "")
+				local mkv_info = utils.file_info(cachePath .. pathSep .. entry)
+				if mkv_info and mkv_info.size and mkv_info.size > 0 then
+					local mka_info = utils.file_info(cachePath .. pathSep .. base .. ".mka")
+					local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
+					return base, has_mka
+				end
+			end
+		end
+	end
+
+	return nil, false
+end
+
+local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	local audio = ""
 	if has_audio then
 		local audio_path = fdestination .. ".mka"
@@ -333,7 +390,11 @@ local function load_files(dtitle, fdestination, has_audio)
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	replace_playlist_entry(nextIndex, fdestination .. ".mkv", opts_str)
 
-	notify_osd("Preload complete: " .. format_osd_title(displayTitle), 3)
+	if is_from_cache then
+		notify_osd("Loaded from cache: " .. format_osd_title(displayTitle), 3)
+	else
+		notify_osd("Preload complete: " .. format_osd_title(displayTitle), 3)
+	end
 
 	nextIndex = nil
 	caught = true
@@ -383,7 +444,7 @@ waiter = mp.add_periodic_timer(0.25, function()
 	local audio_ready = (fAudio == "") or (audio_file_exists and audioDone)
 
 	if video_ready and audio_ready then
-		load_files(title, destination, fAudio ~= "")
+		load_files(title, destination, fAudio ~= "", false)
 	elseif waits >= max_waits then
 		print("---preload timeout reached, aborting and reverting to url---")
 		handle_download_failure("Timeout")
@@ -644,15 +705,25 @@ local function download_files(_, result, _)
 	destination = string.match(req_dl.filename, "(.+)%.[^%.]+$") or req_dl.filename
 	_, title = utils.split_path(destination)
 	cleanTitle = json.title or title
+	dvID = json.id or tostring(os.time())
+	chaptersByID[dvID] = build_chapters(json)
 
-	-- Remove stale or temporary files with the same base name to prevent WinError 183 on Windows
+	local has_temp_mkv = utils.file_info(cachePath .. pathSep .. title .. ".temp.mkv") ~= nil
+	local has_temp_mka = utils.file_info(cachePath .. pathSep .. title .. ".temp.mka") ~= nil
+	if not has_temp_mkv and not has_temp_mka then
+		local cached_base, cached_has_mka = find_cached_media(title, dvID)
+		if cached_base then
+			print("cache hit! loading existing preloaded file without re-downloading: " .. cached_base)
+			fAudio = cached_has_mka and "cached" or ""
+			load_files(cached_base, cachePath .. pathSep .. cached_base, cached_has_mka, true)
+			return
+		end
+	end
+
 	os.remove(cachePath .. pathSep .. title .. ".mkv")
 	os.remove(cachePath .. pathSep .. title .. ".temp.mkv")
 	os.remove(cachePath .. pathSep .. title .. ".mka")
 	os.remove(cachePath .. pathSep .. title .. ".temp.mka")
-
-	dvID = json.id or tostring(os.time())
-	chaptersByID[dvID] = build_chapters(json)
 
 	local fVideo = json.format_id or ""
 	fAudio = ""
@@ -673,9 +744,11 @@ local function download_files(_, result, _)
 
 	local currentSession = downloadSession
 	local _, plus_count = fVideo:gsub("%+", "")
+	local raw_single = mp.get_opt(mp.get_script_name() .. "-single_download") or opts.single_download
+	local use_single_process = is_true(raw_single) or (plus_count > 1)
 
-	if plus_count > 1 then
-		-- Multistream mode (e.g., video + audio1 + audio2): download & mux directly into a single .mkv file
+	if use_single_process then
+		-- Single yt-dlp process mode (sequential download & merge into a single .mkv file)
 		fAudio = ""
 		audioDone = true
 		local args = {
@@ -699,13 +772,13 @@ local function download_files(_, result, _)
 			if currentSession ~= downloadSession then return end
 			VideoDownloadHandle = nil
 			if res and not res.killed_by_us and res.status ~= 0 then
-				handle_download_failure("Video/Multiaudio error")
+				handle_download_failure("Download/Merge error")
 			else
 				videoDone = true
 			end
 		end)
 	else
-		-- Standard mode (1 video + 1 audio, or single stream)
+		-- Parallel mode (separate .mkv video + .mka audio downloads)
 		if plus_count == 1 then
 			fAudio = string.match(fVideo, "%+([^/]+)") or ""
 			fVideo = string.match(fVideo, "([^/+]+)%+") or fVideo
@@ -835,6 +908,35 @@ DL = function()
 	nextFile = nextItem
 	if nextFile and caught then
 		caught = false
+
+		local quick_id = extract_video_id(nextFile)
+		if quick_id then
+			local cached_base, cached_has_mka = find_cached_media(nil, quick_id)
+			if cached_base then
+				local has_temp = utils.file_info(cachePath .. pathSep .. cached_base .. ".temp.mkv") ~= nil
+					or utils.file_info(cachePath .. pathSep .. cached_base .. ".temp.mka") ~= nil
+				if not has_temp then
+					print("fast cache hit by video ID! loading directly: " .. cached_base)
+					local info_path = cachePath .. pathSep .. cached_base .. ".info.json"
+					local info_f = io.open(info_path, "r")
+					if info_f then
+						local raw_json = info_f:read("*a")
+						info_f:close()
+						local parsed = utils.parse_json(raw_json)
+						if parsed then
+							cleanTitle = parsed.title or cached_base
+							dvID = parsed.id or quick_id
+							chaptersByID[dvID] = build_chapters(parsed)
+						end
+					end
+					if dvID == "" then dvID = quick_id end
+					fAudio = cached_has_mka and "cached" or ""
+					load_files(cached_base, cachePath .. pathSep .. cached_base, cached_has_mka, true)
+					return
+				end
+			end
+		end
+
 		mp.enable_messages("info")
 		if ytdl == "" then
 			findYTDLP()
@@ -886,7 +988,7 @@ mp.add_hook("on_unload", 50, function()
 	waiter:kill()
 	waits = 0
 	abort_downloads()
-	if title ~= "" and not watchedFiles[title] then
+	if title ~= "" and not videoDone and not watchedFiles[title] then
 		deletePreload(title, false)
 	end
 	nextIndex = nil
@@ -925,22 +1027,18 @@ end
 mp.register_event("shutdown", function()
 	abort_downloads()
 
-	-- Remove preloaded video/audio/subtitle files that were never watched
+	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
+	local clear_opt = tostring(raw_opt):lower()
+	local tempFile = cachePath .. pathSep .. "temp.files"
+
 	local all_entries = utils.readdir(cachePath, "files")
 	if all_entries then
 		for _, entry in ipairs(all_entries) do
-			local base = entry:gsub("%.[^%.]+$", "")
-			-- Handle double extensions like title [id].id.vtt or title [id].info.json
-			base = base:gsub("%.info$", ""):gsub("%.[a-zA-Z%-]+$", "")
-			if base ~= "" and entry ~= "temp.files" and not watchedFiles[base] then
+			if entry:lower():match("%.temp%.[^%.]+$") then
 				os.remove(cachePath .. pathSep .. entry)
 			end
 		end
 	end
-
-	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
-	local clear_opt = tostring(raw_opt):lower()
-	local tempFile = cachePath .. pathSep .. "temp.files"
 
 	if clear_opt == "all" or is_true(clear_opt) then
 		clearCacheDir("all")
