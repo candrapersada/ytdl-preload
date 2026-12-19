@@ -1,0 +1,28 @@
+# Example mpv.conf & Auto-Profiles for ytdl_preload
+# Place these snippets inside your mpv.conf file
+
+# 1. Preferred video, audio, and subtitle languages
+alang=ja,jpn,id,ind,en,eng
+vlang=ja,jpn,id,ind,en,eng
+slang=id,ind,en,eng,ja,jpn
+
+# 2. Recommended ytdl-format (supports multi-language audio/video streams)
+ytdl-format=bv[language^=ja]+bv[language^=id]+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]/bv+ba[language^=id]/bv*+ba[format_id!*=drc]/bv*+ba/b
+
+# 3. Auto-profile: Disable preloading for live streams to avoid infinite waiting
+[ytdl-live-stream]
+profile-desc=Disable ytdl_preload on live streams
+profile-cond=get("demuxer-via-network") and get("duration", 0) == 0
+script-opts-append=enable_ytdl_preload=no
+
+# 4. Auto-profile: Cap video resolution to 1080p for faster background preloading
+[ytdl-1080p-cap]
+profile-desc=Cap ytdl resolution at 1080p for network streams
+profile-cond=get("demuxer-via-network")
+ytdl-format=bv[height<=1080]+ba/b[height<=1080]/bv+ba/b
+
+# 5. Auto-profile: Use single_download mode for specific sites that require direct muxing
+[ytdl-single-mux-sites]
+profile-desc=Force single_download mode for complex multi-stream sites
+profile-cond=path:find("youtube%.com") or path:find("youtu%.be")
+script-opts-append=ytdl_preload-single_download=no
