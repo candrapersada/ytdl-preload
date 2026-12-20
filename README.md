@@ -83,16 +83,3 @@ To customize keybindings, add them to your `input.conf`:
 # y script-binding toggle_ytdl_preload
 # Alt+p script-binding toggle_expand_playlist
 ```
-
----
-
-## Credits & Acknowledgments
-
-* Based on the original **[ytdl-preload](https://github.com/bitingsock/ytdl-preload)** script by **[bitingsock](https://github.com/bitingsock)**.
-* Chapter extraction and `yt-dlp` binary discovery logic adapted from `mpv`'s built-in **[ytdl_hook.lua](https://github.com/mpv-player/mpv/blob/master/player/lua/ytdl_hook.lua)**.
-
----
-
-## License
-
-This project is open-source and distributed under the **MIT License**.
