@@ -1,6 +1,8 @@
 ----------------------
 -- #example ytdl_preload.conf
 -- # make sure lines do not have trailing whitespace
+-- #example ytdl_preload.conf
+-- # make sure lines do not have trailing whitespace
 -- # ytdl_opt has no sanity check and should be formatted exactly how it would appear in yt-dlp CLI, they are split into a key/value pair on whitespace
 -- # at least on Windows, do not escape '\' in temp, just use a single one for each divider
 
@@ -8,7 +10,8 @@
 -- subdir=
 -- keep_faults=no
 -- clear_cache_on_exit=no
--- clear_cache_on_startup=no
+-- clear_cache_on_startup=yes
+-- cache_max_age=3600
 -- single_download=no
 -- exclude_expand=
 -- exclude_preload=
@@ -56,7 +59,8 @@ local opts = {
 	format = "",
 	keep_faults = tostring(mp.get_opt(mp.get_script_name() .. "-keep_faults") or "false"),
 	clear_cache_on_exit = "false",
-	clear_cache_on_startup = "false",
+	clear_cache_on_startup = "true",
+	cache_max_age = 3600, -- minimum file age in seconds before deletion on startup/exit (default 3600 = 1 hour)
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
@@ -100,8 +104,6 @@ local cachePath = mp.command_native({"expand-path", opts.temp})
 
 local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
 local chaptersByID = {}
-local filesToDelete = {}
-local watchedFiles = {}
 local AudioDownloadHandle = nil
 local VideoDownloadHandle = nil
 local JsonDownloadHandle = nil
@@ -471,13 +473,6 @@ end, true)
 mp.add_hook("on_preloaded", 10, function()
 	local path = mp.get_property("path") or ""
 	if string.find(path, cachePath, 1, true) then
-		local _, loaded_file = utils.split_path(path)
-		local base_name = loaded_file:gsub("%.[^%.]+$", "")
-		if base_name ~= "" then
-			watchedFiles[base_name] = true
-			table.insert(filesToDelete, base_name)
-		end
-
 		local id = mp.get_opt("ytdl_preload-id") or ""
 		local saved_chapters = chaptersByID[id]
 		if saved_chapters and next(saved_chapters) ~= nil then
@@ -1082,7 +1077,7 @@ mp.add_hook("on_unload", 50, function()
 	end
 
 	abort_downloads()
-	if title ~= "" and not videoDone and not watchedFiles[title] then
+	if title ~= "" and not videoDone then
 		deletePreload(title, false)
 	end
 	if dvID ~= "" and not videoDone then
@@ -1123,6 +1118,22 @@ local function clearCacheDir(mode)
 	end
 end
 
+local function clearExpiredCache()
+	local entries = utils.readdir(cachePath, "files")
+	if not entries then return end
+	local now = os.time()
+	local raw_age = mp.get_opt(mp.get_script_name() .. "-cache_max_age") or opts.cache_max_age
+	local min_age_seconds = tonumber(raw_age) or 3600
+
+	for _, entry in ipairs(entries) do
+		local full_path = cachePath .. pathSep .. entry
+		local info = utils.file_info(full_path)
+		if info and info.mtime and (now - info.mtime) > min_age_seconds then
+			os.remove(full_path)
+		end
+	end
+end
+
 mp.register_event("shutdown", function()
 	abort_downloads()
 
@@ -1132,56 +1143,21 @@ mp.register_event("shutdown", function()
 
 	local raw_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_exit") or opts.clear_cache_on_exit
 	local clear_opt = tostring(raw_opt):lower()
-	local tempFile = cachePath .. pathSep .. "temp.files"
-
-	local all_entries = utils.readdir(cachePath, "files")
-	if all_entries then
-		for _, entry in ipairs(all_entries) do
-			if entry:lower():match("%.temp%.[^%.]+$") then
-				os.remove(cachePath .. pathSep .. entry)
-			end
-		end
-	end
 
 	if clear_opt == "all" or is_true(clear_opt) then
 		clearCacheDir("all")
-		os.remove(tempFile)
 		return
 	elseif clear_opt == "json" then
 		clearCacheDir("json")
 	end
 
-	local startup_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_startup") or opts.clear_cache_on_startup
-	if is_true(startup_opt) then
-		local ftd = io.open(tempFile, "a")
-		if ftd then
-			for _, v in pairs(filesToDelete) do
-				ftd:write(v .. "\n")
-			end
-			ftd:close()
-		end
-	elseif clear_opt == "json" then
-		os.remove(tempFile)
-	end
+	clearExpiredCache()
 end)
 
 local startup_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_startup") or opts.clear_cache_on_startup
 if is_true(startup_opt) then
-	local startupTempFile = cachePath .. pathSep .. "temp.files"
-	local ftd = io.open(startupTempFile, "r")
-	if ftd then
-		for line in ftd:lines() do
-			local clean_line = line:gsub("%s+$", "")
-			if clean_line ~= "" then
-				deletePreload(clean_line, false)
-			end
-		end
-		ftd:close()
-		local clearFtd = io.open(startupTempFile, "w")
-		if clearFtd then
-			clearFtd:close()
-		end
-	end
+	clearExpiredCache()
+	os.remove(cachePath .. pathSep .. "temp.files")
 end
 
 mp.add_key_binding("Y", "toggle_ytdl_preload", function()
