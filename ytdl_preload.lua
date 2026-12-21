@@ -809,6 +809,8 @@ local function addOPTS(old, fdrop)
 		local opt = mp.get_opt(mp.get_script_name() .. "-ytdl_opt" .. i)
 		if opt ~= nil then
 			additionalOpts["ytdl_opt" .. i] = opt
+		else
+			additionalOpts["ytdl_opt" .. i] = opts["ytdl_opt" .. i] or ""
 		end
 	end
 	for i = 1, 99 do
@@ -1364,7 +1366,9 @@ DL = function()
 				getFormat = false
 			end
 		end
-		local current_format = (opts.format ~= nil and opts.format ~= "") and opts.format or mp.get_property("ytdl-format")
+		local opt_format = mp.get_opt(mp.get_script_name() .. "-format")
+		local raw_format = (opt_format ~= nil) and opt_format or opts.format
+		local current_format = (raw_format ~= nil and raw_format ~= "") and raw_format or mp.get_property("ytdl-format")
 		if getFormat and current_format ~= nil and current_format ~= "" then
 			table.insert(args, "-f")
 			table.insert(args, current_format)
