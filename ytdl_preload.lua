@@ -11,6 +11,8 @@
 -- clear_cache_on_startup=yes
 -- cache_max_age=3600
 -- single_download=no
+-- single_download=non-youtube
+-- single_download=youtube,example.com
 -- exclude_expand=
 -- exclude_preload=
 -- url_patterns=^https?://,^ftps?://
@@ -72,7 +74,7 @@ local opts = {
 	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds, 0 = unlimited)
 	max_duration = 1800, -- maximum video duration in seconds to preload (default 1800 seconds = 30 minutes, 0 = unlimited)
 	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
-	single_download = "false" -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no)
+	single_download = "false" -- yes/no, youtube, non-youtube, domains separated by commas; single process outputs .mkv
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -300,6 +302,8 @@ local audioDone = false
 local downloadFailed = false
 local downloadSession = 0
 local failedUrls = {}
+local expandedUrls = {}
+local replacedEntries = {}
 
 local generic_ids = {
 	video = true,
@@ -314,7 +318,11 @@ local generic_ids = {
 	play = true,
 	default = true,
 	file = true,
-	download = true
+	download = true,
+	title = true,
+	episode = true,
+	movie = true,
+	show = true
 }
 
 local function hash_url(str)
@@ -325,10 +333,16 @@ local function hash_url(str)
 	return string.format("%08x", h)
 end
 
+local function normalize_url(url)
+	if not url or url == "" then return "" end
+	return url:gsub("#.*$", ""):gsub("/+$", "")
+end
+
+-- Treat purely numeric IDs (like "6654") or short IDs (< 6 chars) as non-unique across sites
 local function is_generic_id(id)
 	if not id or id == "" then return true end
 	local clean = tostring(id):lower():gsub("^%s+", ""):gsub("%s+$", "")
-	if #clean < 3 or generic_ids[clean] then
+	if #clean < 6 or generic_ids[clean] or clean:match("^%d+$") then
 		return true
 	end
 	return false
@@ -428,12 +442,18 @@ local function build_fallback_opts()
 	return table.concat(fallback_opts, ",")
 end
 
-local function replace_playlist_entry(idx, url, load_opts)
+local function replace_playlist_entry(idx, url, load_opts, is_fallback)
 	if not idx then return false, false end
 	local count = tonumber(mp.get_property("playlist-count")) or 0
 	if idx < 0 or idx >= count then
 		return false, false
 	end
+
+	local replace_key = tostring(idx) .. "|" .. url
+	if replacedEntries[replace_key] then
+		return false, false
+	end
+	replacedEntries[replace_key] = true
 
 	local current_pos = tonumber(mp.get_property("playlist-pos")) or -1
 	local playing_pos = tonumber(mp.get_property("playlist-playing-pos")) or -1
@@ -448,7 +468,7 @@ local function replace_playlist_entry(idx, url, load_opts)
 		options = load_opts or ""
 	})
 	mp.commandv("playlist-remove", idx + 1)
-	if was_active then
+	if was_active and not is_fallback then
 		mp.commandv("playlist-play-index", idx)
 	end
 	is_modifying_playlist = false
@@ -468,6 +488,7 @@ local function apply_fault_policy(reason_msg, pre_snapshot)
 
 	if target_url and target_url ~= "" then
 		failedUrls[target_url] = true
+		failedUrls[normalize_url(target_url)] = true
 	end
 
 	abort_downloads()
@@ -516,7 +537,7 @@ local function apply_fault_policy(reason_msg, pre_snapshot)
 		print("keeping faulty video (entry number: " .. tostring((target_idx or -1) + 1) .. ", reason: " .. reason .. ") as URL")
 		notify_osd("Preload failed (" .. reason .. "): Keeping original URL", 4)
 		if target_idx ~= nil and current_entry == target_url and fallback_opts_str ~= "" then
-			replace_playlist_entry(target_idx, target_url, fallback_opts_str)
+			replace_playlist_entry(target_idx, target_url, fallback_opts_str, true)
 		end
 		reset_preload_state()
 	end
@@ -635,13 +656,14 @@ local function find_cached_media(target_title, video_id)
 
 	if target_title and target_title ~= "" then
 		local mkv_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mkv")
-		if mkv_info and mkv_info.size and mkv_info.size > 0 then
+		if mkv_info and mkv_info.size and mkv_info.size > 1024 then
 			local mka_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mka")
 			local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
 			return target_title, has_mka
 		end
 	end
 
+	-- Only match by [id].mkv if ID is long & non-numeric to prevent collisions like [6654] across different sites
 	if video_id and video_id ~= "" and not is_generic_id(video_id) then
 		local suffix = "[" .. video_id .. "].mkv"
 		local suffix_len = #suffix
@@ -649,7 +671,7 @@ local function find_cached_media(target_title, video_id)
 			if #entry > suffix_len and entry:sub(-suffix_len) == suffix then
 				local base = entry:gsub("%.mkv$", "")
 				local mkv_info = utils.file_info(cachePath .. pathSep .. entry)
-				if mkv_info and mkv_info.size and mkv_info.size > 0 then
+				if mkv_info and mkv_info.size and mkv_info.size > 1024 then
 					local mka_info = utils.file_info(cachePath .. pathSep .. base .. ".mka")
 					local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
 					return base, has_mka
@@ -688,10 +710,11 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	end
 	if nextFile and nextFile ~= "" then
 		urlCacheIndex[nextFile] = dtitle
+		urlCacheIndex[normalize_url(nextFile)] = dtitle
 	end
 
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
-	local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str)
+	local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str, false)
 
 	if replaced then
 		if switched_live then
@@ -702,7 +725,7 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 			notify_osd("Preload complete: " .. format_osd_title(displayTitle), 3)
 		end
 	else
-		print("---skipped playlist replacement: entry no longer exists---")
+		print("---skipped playlist replacement: entry no longer exists or already replaced---")
 	end
 
 	reset_preload_state()
@@ -923,6 +946,35 @@ local function is_domain_in_list(url, opt_key)
 	return false
 end
 
+local function should_single_download(url)
+    local raw = mp.get_opt(mp.get_script_name() .. "-single_download")
+        or opts.single_download or "false"
+    raw = tostring(raw):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if raw == "yes" or raw == "true" or raw == "all" then return true end
+    if raw == "no" or raw == "false" or raw == "none" or raw == "" then return false end
+    local host = extract_host(url)
+    if host == "" then return false end
+    local is_yt = is_youtube_url(url)
+    for token in raw:gmatch("[^,%s]+") do
+        if token == "yes" or token == "true" or token == "all" then
+            return true
+        elseif token == "youtube" or token == "yt" then
+            if is_yt then return true end
+        elseif token == "non-youtube" or token == "nonyoutube"
+            or token == "non_youtube" or token == "other" then
+            if not is_yt then return true end
+        elseif token ~= "no" and token ~= "false" and token ~= "none" then
+            local domain = token:gsub("^[%a][%w%+%-%.]*://", "")
+                :gsub("/.*$", ""):gsub(":%d+$", "")
+            if domain ~= "" and (host == domain
+                or host:sub(-(#domain + 1)) == "." .. domain) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function rename_generic_files(old_base, new_base)
 	if old_base == new_base then return old_base end
 	local entries = utils.readdir(cachePath, "files")
@@ -988,8 +1040,21 @@ local function download_files(_, result, _, pre_snapshot)
 	if json._type == "playlist" then
 		cleanup_new_orphan_files(pre_snapshot)
 		local check_url = json.webpage_url or nextFile or ""
+		local norm_next = normalize_url(nextFile)
+
+		-- Guard against recursive playlist expansion loops (e.g., StreamingCommunity returning itself)
+		if expandedUrls[nextFile] or (norm_next ~= "" and expandedUrls[norm_next]) then
+			print("recursive playlist expansion blocked for: " .. tostring(nextFile))
+			failedUrls[nextFile] = true
+			if norm_next ~= "" then failedUrls[norm_next] = true end
+			reset_preload_state()
+			return
+		end
+
 		if not expandPlaylist or is_domain_in_list(check_url, "exclude_expand") then
 			print("playlist detected (or excluded domain). abort preload")
+			failedUrls[nextFile] = true
+			if norm_next ~= "" then failedUrls[norm_next] = true end
 			reset_preload_state()
 			return
 		end
@@ -1000,24 +1065,34 @@ local function download_files(_, result, _, pre_snapshot)
 			autoRefererOrigin = base_url:match("^(https?://[^/]+)") or ""
 
 			local resolved_entries = {}
+			local seen_in_batch = {}
 			for _, entry in ipairs(json.entries) do
 				local resolved = resolve_playlist_entry_url(entry, base_url, autoRefererOrigin, json.ie_key)
 				if resolved then
-					table.insert(resolved_entries, {
-						url = resolved,
-						title = entry.title
-					})
+					local norm_res = normalize_url(resolved)
+					-- Skip self-referential entries that point back to the parent playlist URL
+					if norm_res ~= norm_next and norm_res ~= normalize_url(base_url) and not seen_in_batch[norm_res] then
+						seen_in_batch[norm_res] = true
+						table.insert(resolved_entries, {
+							url = resolved,
+							title = entry.title
+						})
+					end
 				end
 			end
 
 			if #resolved_entries == 0 then
-				print("playlist expansion yielded no valid entry URLs; falling back to native playback")
+				print("playlist expansion yielded no distinct entry URLs (prevented loop); falling back to native playback")
 				if nextFile and nextFile ~= "" then
 					failedUrls[nextFile] = true
+					if norm_next ~= "" then failedUrls[norm_next] = true end
 				end
 				reset_preload_state()
 				return
 			end
+
+			expandedUrls[nextFile] = true
+			if norm_next ~= "" then expandedUrls[norm_next] = true end
 
 			print("playlist detected. expanding " .. #resolved_entries .. " valid entries")
 			local insert_pos = nextIndex
@@ -1050,6 +1125,10 @@ local function download_files(_, result, _, pre_snapshot)
 			DL()
 		else
 			print("empty playlist detected. abort preload")
+			if nextFile and nextFile ~= "" then
+				failedUrls[nextFile] = true
+				if norm_next ~= "" then failedUrls[norm_next] = true end
+			end
 			reset_preload_state()
 		end
 		return
@@ -1061,6 +1140,7 @@ local function download_files(_, result, _, pre_snapshot)
 		print(string.format("---skipping preload: video duration (%.0fs) exceeds max_duration (%ds)---", tonumber(json.duration), max_dur))
 		if nextFile and nextFile ~= "" then
 			failedUrls[nextFile] = true
+			failedUrls[normalize_url(nextFile)] = true
 		end
 		reset_preload_state()
 		return
@@ -1077,15 +1157,15 @@ local function download_files(_, result, _, pre_snapshot)
 	local _, raw_title = utils.split_path(raw_dest)
 	local infojson_path = req_dl.infojson_filename
 
-	-- Disambiguate generic IDs/titles (e.g., index [index]) using URL hash so distinct URLs never collide
+	-- Disambiguate generic or short/numeric IDs (e.g., index [index] or [6654]) using URL hash so distinct URLs never collide
 	if is_generic_id(json.id) and nextFile and nextFile ~= "" then
-		local url_tag = hash_url(nextFile)
+		local url_tag = hash_url(normalize_url(nextFile))
 		local unique_title = raw_title .. " [" .. url_tag .. "]"
 		raw_title = rename_generic_files(raw_title, unique_title)
 		infojson_path = cachePath .. pathSep .. raw_title .. ".info.json"
 		dvID = url_tag
 	else
-		dvID = json.id or hash_url(nextFile or tostring(os.time()))
+		dvID = json.id or hash_url(normalize_url(nextFile or tostring(os.time())))
 	end
 
 	title = raw_title
@@ -1094,6 +1174,7 @@ local function download_files(_, result, _, pre_snapshot)
 	chaptersByID[dvID] = build_chapters(json)
 	if nextFile and nextFile ~= "" then
 		urlCacheIndex[nextFile] = title
+		urlCacheIndex[normalize_url(nextFile)] = title
 	end
 
 	local has_temp_mkv = utils.file_info(cachePath .. pathSep .. title .. ".temp.mkv") ~= nil
@@ -1127,8 +1208,7 @@ local function download_files(_, result, _, pre_snapshot)
 
 	local currentSession = downloadSession
 	local _, plus_count = fVideo:gsub("%+", "")
-	local raw_single = mp.get_opt(mp.get_script_name() .. "-single_download") or opts.single_download
-	local use_single_process = is_true(raw_single) or (plus_count > 1)
+	local use_single_process = should_single_download(nextFile) or (plus_count > 1)
 
 	if use_single_process then
 		-- Single yt-dlp process mode (sequential download & merge into a single .mkv file)
@@ -1266,7 +1346,8 @@ DL = function()
 		return
 	end
 
-	if failedUrls[nextItem] then
+	local norm_item = normalize_url(nextItem)
+	if failedUrls[nextItem] or (norm_item ~= "" and failedUrls[norm_item]) then
 		return
 	end
 
@@ -1312,7 +1393,7 @@ DL = function()
 	if nextFile and caught then
 		caught = false
 
-		local mapped_base = urlCacheIndex[nextFile]
+		local mapped_base = urlCacheIndex[nextFile] or (norm_item ~= "" and urlCacheIndex[norm_item])
 		local quick_id = extract_video_id(nextFile)
 		if mapped_base or quick_id then
 			local cached_base, cached_has_mka = find_cached_media(mapped_base, quick_id)
@@ -1492,6 +1573,8 @@ mp.add_key_binding("Y", "toggle_ytdl_preload", function()
 	enabled = not enabled
 	if enabled == true then
 		failedUrls = {}
+		expandedUrls = {}
+		replacedEntries = {}
 		DL()
 	end
 	mp.osd_message("enable_ytdl_preload=" .. tostring(enabled))
