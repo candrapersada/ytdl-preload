@@ -31,6 +31,14 @@
 -- #   non-youtube    -> keep all failed non-YouTube URLs, remove failed YouTube URLs
 -- #   direct,youtube -> combine multiple rules separated by commas (e.g., direct,non-youtube)
 
+-- # single_download options:
+-- #   no / false                  -> parallel download (.mkv + .mka) unless format has >1 '+' (default)
+-- #   yes / true                  -> single yt-dlp process (download & mux into .mkv) for all URLs
+-- #   non-youtube                 -> single process for all non-YouTube URLs
+-- #   youtube                     -> single process for YouTube URLs
+-- #   direct                      -> single process for direct media links
+-- #   domain1.com,domain2.com     -> single process for matching domains/subdomains (can be combined with rules above)
+
 -- #example mpv.conf (optional format & language preferences)
 -- # ytdl-format=bv[language^=ja]+bv[language^=id]+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]+ba[language^=id]/bv+ba[language^=ja]/bv+ba[language^=id]/bv*+ba[format_id!*=drc]/bv*+ba/b
 -- # alang=ja,jpn,id,ind,en,eng
@@ -72,7 +80,7 @@ local opts = {
 	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds, 0 = unlimited)
 	max_duration = 1800, -- maximum video duration in seconds to preload (default 1800 seconds = 30 minutes, 0 = unlimited)
 	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
-	single_download = "false" -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no)
+	single_download = "false" -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no/non-youtube/domains)
 }
 local toggleFaults = ""
 for i = 1, 99 do
@@ -107,6 +115,15 @@ local function is_youtube_url(url)
 		or host == "youtube-nocookie.com" or host:sub(-21) == ".youtube-nocookie.com"
 end
 
+local function extract_host(url)
+	if not url or url == "" then return "" end
+	local host = url:match("^[%a][%w%+%-%.]*://([^/:?#]+)")
+	if not host then
+		host = url:match("^([^/:?#]+)")
+	end
+	return (host or ""):lower()
+end
+
 local function get_raw_keep_faults()
 	if toggleFaults ~= "" then
 		return toggleFaults
@@ -139,6 +156,40 @@ local function should_keep_fault(url)
 			return true
 		elseif (token == "youtube" or token == "yt") and is_yt then
 			return true
+		end
+	end
+
+	return false
+end
+
+local function should_single_download(url)
+	local raw = tostring(mp.get_opt(mp.get_script_name() .. "-single_download") or opts.single_download or "false")
+	raw = raw:lower():gsub("^%s+", ""):gsub("%s+$", "")
+	if raw == "" or raw == "false" or raw == "no" or raw == "none" then
+		return false
+	end
+	if raw == "true" or raw == "yes" or raw == "all" then
+		return true
+	end
+
+	local is_yt = is_youtube_url(url)
+	local is_direct = is_direct_media_url(url)
+	local host = extract_host(url)
+
+	for token in raw:gmatch("[^,%s]+") do
+		if token == "true" or token == "yes" or token == "all" then
+			return true
+		elseif (token == "non-youtube" or token == "nonyoutube" or token == "non_youtube" or token == "other") and not is_yt then
+			return true
+		elseif (token == "youtube" or token == "yt") and is_yt then
+			return true
+		elseif (token == "direct" or token == "direct_link" or token == "direct-link" or token == "media") and is_direct then
+			return true
+		else
+			local clean_dom = token:gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
+			if clean_dom ~= "" and (host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom)) then
+				return true
+			end
 		end
 	end
 
@@ -893,15 +944,6 @@ local enabled = not is_false(lastEnabledOpt)
 local lastExpandOpt = mp.get_opt("expand_playlist_preload")
 local expandPlaylist = not is_false(lastExpandOpt)
 
-local function extract_host(url)
-	if not url or url == "" then return "" end
-	local host = url:match("^[%a][%w%+%-%.]*://([^/:?#]+)")
-	if not host then
-		host = url:match("^([^/:?#]+)")
-	end
-	return (host or ""):lower()
-end
-
 local function is_domain_in_list(url, opt_key)
 	if not url or url == "" then return false end
 	local list = opts[opt_key] or ""
@@ -1125,8 +1167,8 @@ local function download_files(_, result, _, pre_snapshot)
 
 	local currentSession = downloadSession
 	local _, plus_count = fVideo:gsub("%+", "")
-	local raw_single = mp.get_opt(mp.get_script_name() .. "-single_download") or opts.single_download
-	local use_single_process = is_true(raw_single) or (plus_count > 1)
+	local target_url = json.webpage_url or nextFile or ""
+	local use_single_process = should_single_download(target_url) or (plus_count > 1)
 
 	if use_single_process then
 		-- Single yt-dlp process mode (sequential download & merge into a single .mkv file)
