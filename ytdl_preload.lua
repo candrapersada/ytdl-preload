@@ -5,7 +5,6 @@
 -- # at least on Windows, do not escape '\' in temp, just use a single one for each divider
 
 -- temp=D:\ytdl
--- subdir=
 -- keep_faults=direct
 -- clear_cache_on_exit=no
 -- clear_cache_on_startup=yes
@@ -66,9 +65,11 @@ local function is_false(val)
 	return s == "false" or s == "no"
 end
 
+local default_temp_base = platform_is_windows and (os.getenv("TEMP") or "C:\\temp") or "/tmp"
+default_temp_base = default_temp_base:gsub("[/\\]+$", "") .. pathSep .. "ytdl"
+
 local opts = {
-	temp = platform_is_windows and os.getenv("TEMP") or "/tmp",
-	subdir = "ytdl",
+	temp = default_temp_base,
 	format = "",
 	keep_faults = tostring(mp.get_opt(mp.get_script_name() .. "-keep_faults") or "false"),
 	clear_cache_on_exit = "false",
@@ -204,16 +205,9 @@ local function notify_osd(msg_text, duration_sec)
 end
 
 if opts.temp == nil or opts.temp == "" then
-	opts.temp = platform_is_windows and "C:\\temp" or "/tmp"
+	opts.temp = default_temp_base
 end
 opts.temp = opts.temp:gsub("[/\\]+$", "")
-
-if opts.subdir ~= nil and opts.subdir ~= "" then
-	local clean_subdir = opts.subdir:gsub("^[/\\]+", ""):gsub("[/\\]+$", "")
-	if clean_subdir ~= "" and not opts.temp:lower():match("[/\\]" .. clean_subdir:lower():gsub("([%.%+%-%*%?%[%]%^%$%(%)%%])", "%%%1") .. "$") then
-		opts.temp = opts.temp .. pathSep .. clean_subdir
-	end
-end
 
 local additionalOpts = {}
 for i = 1, 99 do
