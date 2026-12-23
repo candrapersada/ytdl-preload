@@ -45,7 +45,7 @@ Ensure lines do **not** contain trailing whitespace. On Windows, use a single ba
 | `format` | `""` | Custom `yt-dlp` format selector. Falls back to `mpv`'s `ytdl-format` if empty. |
 | `keep_faults` | `no` | Keep failed entries in the playlist as raw URLs (`yes`) or remove them (`no`). |
 | `clear_cache_on_exit` | `no` | Clean cache when `mpv` closes (`yes`/`all`, `json` for metadata only, or `no`). |
-| `clear_cache_on_startup` | `no` | Delete watched cache files from the previous session when `mpv` starts (`yes`/`no`). |
+| `clear_cache_on_startup` | `yes` | Delete watched cache files from the previous session when `mpv` starts (`yes`/`no`). |
 | `single_download` | `no` | Download and merge video + audio in a single `yt-dlp` process (`yes`/`no`). |
 | `exclude_expand` | `""` | Comma-separated domains excluded from automatic playlist expansion. |
 | `exclude_preload` | `""` | Comma-separated domains excluded from preloading. |
