@@ -1052,6 +1052,49 @@ local function is_domain_in_list(url, opt_key)
 	return false
 end
 
+local function should_preload_first(url)
+	if is_domain_in_list(url, "exclude_preload") then
+		return false
+	end
+
+	local raw = togglePreloadFirst
+	if raw == "" then
+		local opt_val = mp.get_opt(mp.get_script_name() .. "-preload_first")
+		raw = (opt_val ~= nil) and tostring(opt_val) or tostring(opts.preload_first or "false")
+	end
+	raw = raw:lower():gsub("^%s+", ""):gsub("%s+$", "")
+
+	if raw == "" or raw == "false" or raw == "no" or raw == "none" then
+		return false
+	end
+	if raw == "true" or raw == "yes" or raw == "all" then
+		return true
+	end
+
+	local is_yt = is_youtube_url(url)
+	local is_direct = is_direct_media_url(url)
+	local host = extract_host(url)
+
+	for token in raw:gmatch("[^,%s]+") do
+		if token == "true" or token == "yes" or token == "all" then
+			return true
+		elseif (token == "non-youtube" or token == "nonyoutube" or token == "non_youtube" or token == "other") and not is_yt then
+			return true
+		elseif (token == "youtube" or token == "yt") and is_yt then
+			return true
+		elseif (token == "direct" or token == "direct_link" or token == "direct-link" or token == "media") and is_direct then
+			return true
+		else
+			local clean_dom = token:gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
+			if clean_dom ~= "" and (host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom)) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
 local function rename_generic_files(old_base, new_base)
 	if old_base == new_base then return old_base end
 	local entries = utils.readdir(cachePath, "files")
