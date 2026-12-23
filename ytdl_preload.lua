@@ -385,6 +385,20 @@ local function is_generic_id(id)
 	return false
 end
 
+-- Prefer the episode-specific identifier for series entries.
+local function preferred_media_id(info, fallback_url)
+	if type(info) == "table" then
+		local episode_id = info.episode_id
+		if episode_id ~= nil and tostring(episode_id) ~= "" and not is_generic_id(episode_id) then
+			return tostring(episode_id)
+		end
+		if info.id ~= nil and not is_generic_id(info.id) then
+			return tostring(info.id)
+		end
+	end
+	return hash_url(fallback_url or "")
+end
+
 local function snapshot_cache_files()
 	local snap = {}
 	local entries = utils.readdir(cachePath, "files")
@@ -1003,7 +1017,7 @@ local function download_files(_, result, _, pre_snapshot)
 	local stdout_str = result.stdout or ""
 	local json = utils.parse_json(stdout_str)
 
-	if (result.status ~= nil and result.status ~= 0) or stderr_str:lower():find("error") then
+	if (result.status ~= nil and result.status ~= 0) or stderr_str:find("ERROR:") then
 		print((stderr_str:gsub("%s+$", "")))
 		local reason = "Metadata error"
 		if stderr_str:lower():find("unsupported url") then
@@ -1120,14 +1134,14 @@ local function download_files(_, result, _, pre_snapshot)
 	local infojson_path = req_dl.infojson_filename
 
 	-- Disambiguate generic IDs/titles (e.g., index [index]) using URL hash so distinct URLs never collide
-	if is_generic_id(json.id) and nextFile and nextFile ~= "" then
+	if is_generic_id(json.episode_id or json.id) and nextFile and nextFile ~= "" then
 		local url_tag = hash_url(nextFile)
 		local unique_title = raw_title .. " [" .. url_tag .. "]"
 		raw_title = rename_generic_files(raw_title, unique_title)
 		infojson_path = cachePath .. pathSep .. raw_title .. ".info.json"
 		dvID = url_tag
 	else
-		dvID = json.id or hash_url(nextFile or tostring(os.time()))
+		dvID = preferred_media_id(json, nextFile)
 	end
 
 	title = raw_title
@@ -1371,7 +1385,7 @@ DL = function()
 						local parsed = utils.parse_json(raw_json)
 						if parsed then
 							cleanTitle = parsed.title or cached_base
-							dvID = parsed.id or quick_id or ""
+							dvID = preferred_media_id(parsed, nextFile)
 							chaptersByID[dvID] = build_chapters(parsed)
 						end
 					end
@@ -1397,6 +1411,8 @@ DL = function()
 			"--skip-download",
 			restrictFilenames,
 			"--flat-playlist",
+			-- Use episode_id as yt-dlp id before output filenames and info-json are generated.
+			"--parse-metadata", "%(episode_id,id)s:%(id)s",
 			"--no-part",
 			"-o", cachePath .. pathSep .. "%(title)s [%(id)s].%(ext)s",
 			nextFile
