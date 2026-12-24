@@ -1053,6 +1053,7 @@ local function is_domain_in_list(url, opt_key)
 end
 
 local function should_preload_first(url)
+	-- Otomatis no (false) jika domain masuk ke exclude_preload
 	if is_domain_in_list(url, "exclude_preload") then
 		return false
 	end
@@ -1596,13 +1597,15 @@ mp.add_hook("on_load", 10, function(hook)
 		return
 	end
 
-	local pos = tonumber(mp.get_property("playlist-pos")) or -1
-	if pos ~= 0 then
-		return
-	end
+	-- All selected playlist entries are eligible, regardless of index.
+	-- This works with uosc, playlistmanager and native mpv selection.
+	local pos = tonumber(mp.get_property("playlist-pos"))
+	if not pos or pos < 0 then return end
 
 	local path = mp.get_property("path") or ""
-	if path == "" or path == first_url_handled or string.find(path, cachePath, 1, true) then
+	-- Match cache directory prefix, not an arbitrary substring.
+	local is_cached_path = path:sub(1, #cachePath + 1) == cachePath .. pathSep
+	if path == "" or is_cached_path or path == first_url_handled then
 		return
 	end
 
@@ -1614,11 +1617,13 @@ mp.add_hook("on_load", 10, function(hook)
 	preloading_first = true
 	first_load_hook = hook
 	hook:defer()
-	notify_osd("Preloading URL 1 before playback...", 4)
+	notify_osd("Preloading selected playlist entry before playback...", 4)
 	DL()
 end)
 
 mp.add_hook("on_unload", 50, function()
+	-- Permit selecting the same URL again after unloading it.
+	first_url_handled = ""
 	if is_modifying_playlist then return end
 
 	if preloading_first then
