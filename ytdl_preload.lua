@@ -11,11 +11,12 @@
 -- cache_max_age=3600
 -- single_download=no
 -- preload_first=yes
+-- preload_ahead=3  # URL 2, 3, 4 after the selected item; 1 = original behavior
 -- exclude_expand=
 -- exclude_preload=
 -- url_patterns=^https?://,^ftps?://
--- wait_timeout=45
--- max_duration=1800
+-- wait_timeout=0
+-- max_duration=0
 -- osd_notifications=yes
 -- ytdl_opt1=--audio-multistreams
 -- ytdl_opt2=--video-multistreams
@@ -83,11 +84,12 @@ local opts = {
 	exclude_expand = "",
 	exclude_preload = "",
 	url_patterns = "^https?://,^ftps?://",
-	wait_timeout = 30, -- wait timeout in seconds (default 30 seconds, 0 = unlimited)
-	max_duration = 1800, -- maximum video duration in seconds to preload (default 1800 seconds = 30 minutes, 0 = unlimited)
+	wait_timeout = 0, -- wait timeout in seconds (default 0 = unlimited)
+	max_duration = 0, -- maximum video duration in seconds to preload (default 0 = unlimited)
 	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
 	single_download = "false", -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no/non-youtube/domains)
-	preload_first = "false" -- download URL 1 into cache before starting playback (yes/no)
+	preload_first = "false", -- preload selected item before playback
+	preload_ahead = 1 -- number of following playlist entries to preload sequentially (1..20)
 }
 local toggleFaults = ""
 local togglePreloadFirst = ""
@@ -130,45 +132,6 @@ local function extract_host(url)
 		host = url:match("^([^/:?#]+)")
 	end
 	return (host or ""):lower()
-end
-
-local function should_preload_first(url)
-	local raw = togglePreloadFirst
-	if raw == "" then
-		local opt_val = mp.get_opt(mp.get_script_name() .. "-preload_first")
-		raw = (opt_val ~= nil) and tostring(opt_val) or tostring(opts.preload_first or "false")
-	end
-	raw = raw:lower():gsub("^%s+", ""):gsub("%s+$", "")
-
-	if raw == "" or raw == "false" or raw == "no" or raw == "none" then
-		return false
-	end
-	if raw == "true" or raw == "yes" or raw == "all" then
-		return true
-	end
-
-	local is_yt = is_youtube_url(url)
-	local is_direct = is_direct_media_url(url)
-	local host = extract_host(url)
-
-	for token in raw:gmatch("[^,%s]+") do
-		if token == "true" or token == "yes" or token == "all" then
-			return true
-		elseif (token == "non-youtube" or token == "nonyoutube" or token == "non_youtube" or token == "other") and not is_yt then
-			return true
-		elseif (token == "youtube" or token == "yt") and is_yt then
-			return true
-		elseif (token == "direct" or token == "direct_link" or token == "direct-link" or token == "media") and is_direct then
-			return true
-		else
-			local clean_dom = token:gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
-			if clean_dom ~= "" and (host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom)) then
-				return true
-			end
-		end
-	end
-
-	return false
 end
 
 local function get_raw_keep_faults()
@@ -465,15 +428,9 @@ local function snapshot_cache_files()
 end
 
 local function cleanup_new_orphan_files(before_snap)
-	if not before_snap then return end
-	local entries = utils.readdir(cachePath, "files")
-	if entries then
-		for _, entry in ipairs(entries) do
-			if not before_snap[entry] then
-				os.remove(cachePath .. pathSep .. entry)
-			end
-		end
-	end
+	-- A directory-wide snapshot is not proof of ownership: other scripts can write here.
+	-- Do not delete files created by another subprocess or player.
+	return
 end
 
 local function reset_preload_state()
@@ -578,6 +535,7 @@ local function replace_playlist_entry(idx, url, load_opts)
 end
 
 local DL
+local continue_queue
 
 -- Unified fault handler honoring keep_faults rules (no, yes, direct, non-youtube, etc.)
 local function apply_fault_policy(reason_msg, pre_snapshot)
@@ -651,6 +609,7 @@ local function apply_fault_policy(reason_msg, pre_snapshot)
 			release_first_hook()
 		end
 		reset_preload_state()
+		continue_queue()
 	end
 end
 
@@ -676,25 +635,25 @@ local function resolve_playlist_entry_url(entry, base_url, origin, ie_key)
 	local extractor = tostring(ie_key or entry.ie_key or ""):lower()
 	if not raw_url:find("[/%.%?&=]") then
 		if extractor:find("youtube") then
-			return "https://youtube.com" .. raw_url
+			return "https://www.youtube.com/watch?v=" .. raw_url
 		elseif extractor:find("bilibili") then
 			if raw_url:match("^BV") then
-				return "https://bilibili.com" .. raw_url
+				return "https://www.bilibili.com/video/" .. raw_url
 			elseif raw_url:match("^av%d+") then
-				return "https://bilibili.com" .. raw_url
+				return "https://www.bilibili.com/video/" .. raw_url
 			elseif raw_url:match("^ep%d+") or raw_url:match("^ss%d+") then
-				return "https://bilibili.com" .. raw_url
+				return "https://www.bilibili.com/bangumi/play/" .. raw_url
 			end
 		elseif extractor:find("nico") then
 			if raw_url:match("^[a-z][a-z]%d+") then
-				return "https://nicovideo.jp" .. raw_url
+				return "https://www.nicovideo.jp/watch/" .. raw_url
 			end
 		elseif extractor:find("vimeo") and raw_url:match("^%d+$") then
-			return "https://vimeo.com" .. raw_url
+			return "https://vimeo.com/" .. raw_url
 		elseif extractor:find("dailymotion") and raw_url:match("^[a-zA-Z0-9]+$") then
-			return "https://dailymotion.com" .. raw_url
+			return "https://www.dailymotion.com/video/" .. raw_url
 		elseif extractor:find("twitch") and raw_url:match("^%d+$") then
-			return "https://twitch.tv" .. raw_url
+			return "https://www.twitch.tv/videos/" .. raw_url
 		end
 		-- Reject bare unresolved IDs without path/query separators so we don't produce broken root URLs
 		return nil
@@ -767,7 +726,7 @@ local function find_cached_media(target_title, video_id)
 
 	if target_title and target_title ~= "" then
 		local mkv_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mkv")
-		if mkv_info and mkv_info.size and mkv_info.size > 0 then
+		if mkv_info and mkv_info.size and mkv_info.size > 0 and not utils.file_info(cachePath .. pathSep .. target_title .. ".temp.mkv") and not utils.file_info(cachePath .. pathSep .. target_title .. ".temp.mka") then
 			local mka_info = utils.file_info(cachePath .. pathSep .. target_title .. ".mka")
 			local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
 			return target_title, has_mka
@@ -781,7 +740,7 @@ local function find_cached_media(target_title, video_id)
 			if #entry > suffix_len and entry:sub(-suffix_len) == suffix then
 				local base = entry:gsub("%.mkv$", "")
 				local mkv_info = utils.file_info(cachePath .. pathSep .. entry)
-				if mkv_info and mkv_info.size and mkv_info.size > 0 then
+				if mkv_info and mkv_info.size and mkv_info.size > 0 and not utils.file_info(cachePath .. pathSep .. base .. ".temp.mkv") and not utils.file_info(cachePath .. pathSep .. base .. ".temp.mka") then
 					local mka_info = utils.file_info(cachePath .. pathSep .. base .. ".mka")
 					local has_mka = (mka_info ~= nil and mka_info.size ~= nil and mka_info.size > 0)
 					return base, has_mka
@@ -846,6 +805,8 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	reset_preload_state()
 	if switched_live or was_first then
 		DL()
+	else
+		continue_queue()
 	end
 end
 
@@ -854,7 +815,7 @@ local function handle_download_failure(reason_msg)
 end
 
 local parsed_timeout = tonumber(opts.wait_timeout)
-local max_waits = (parsed_timeout == nil) and (30 / 0.25) or ((parsed_timeout <= 0) and 0 or math.max(1, math.floor(parsed_timeout / 0.25)))
+local max_waits = (parsed_timeout == nil or parsed_timeout <= 0) and 0 or math.max(1, math.floor(parsed_timeout / 0.25))
 
 waiter = mp.add_periodic_timer(0.25, function()
 	if downloadFailed then return end
@@ -1100,23 +1061,34 @@ local function rename_generic_files(old_base, new_base)
 	if old_base == new_base then return old_base end
 	local entries = utils.readdir(cachePath, "files")
 	if not entries then return old_base end
-
+	local moves = {}
 	local prefix = old_base .. "."
-	local prefix_len = #prefix
 	for _, entry in ipairs(entries) do
-		if entry:sub(1, prefix_len) == prefix then
-			local suffix = entry:sub(prefix_len)
+		if entry:sub(1, #prefix) == prefix then
 			local src = cachePath .. pathSep .. entry
-			local dst = cachePath .. pathSep .. new_base .. suffix
-			os.remove(dst)
-			os.rename(src, dst)
+			local dst = cachePath .. pathSep .. new_base .. entry:sub(#prefix + 1)
+			if utils.file_info(dst) then return old_base end
+			table.insert(moves, {src = src, dst = dst})
 		end
+	end
+	if #moves == 0 then return old_base end
+	local done = {}
+	for _, move in ipairs(moves) do
+		if not os.rename(move.src, move.dst) then
+			for i = #done, 1, -1 do os.rename(done[i].dst, done[i].src) end
+			return old_base
+		end
+		table.insert(done, move)
 	end
 	return new_base
 end
 
 local function download_files(_, result, _, pre_snapshot)
 	JsonDownloadHandle = nil
+	if not result then
+		apply_fault_policy("Metadata subprocess error", pre_snapshot)
+		return
+	end
 	if result.killed_by_us then
 		cleanup_new_orphan_files(pre_snapshot)
 		print("killed")
@@ -1342,7 +1314,7 @@ local function download_files(_, result, _, pre_snapshot)
 		}, function(_, res, _)
 			if currentSession ~= downloadSession then return end
 			VideoDownloadHandle = nil
-			if res and not res.killed_by_us and res.status ~= 0 then
+			if not res or res.killed_by_us or res.status ~= 0 then
 				handle_download_failure("Download/Merge error")
 			else
 				videoDone = true
@@ -1376,7 +1348,7 @@ local function download_files(_, result, _, pre_snapshot)
 				}, function(_, res, _)
 					if currentSession ~= downloadSession then return end
 					AudioDownloadHandle = nil
-					if res and not res.killed_by_us and res.status ~= 0 then
+					if not res or res.killed_by_us or res.status ~= 0 then
 						handle_download_failure("Audio error")
 					else
 						audioDone = true
@@ -1405,7 +1377,7 @@ local function download_files(_, result, _, pre_snapshot)
 		}, function(_, res, _)
 			if currentSession ~= downloadSession then return end
 			VideoDownloadHandle = nil
-			if res and not res.killed_by_us and res.status ~= 0 then
+			if not res or res.killed_by_us or res.status ~= 0 then
 				handle_download_failure("Video error")
 			else
 				videoDone = true
@@ -1415,6 +1387,31 @@ local function download_files(_, result, _, pre_snapshot)
 
 	waits = 0
 	waiter:resume()
+end
+
+local function get_preload_ahead()
+	local raw = mp.get_opt(mp.get_script_name() .. "-preload_ahead")
+	if raw == nil then raw = opts.preload_ahead end
+	local n = tonumber(raw) or 1
+	if n ~= n then n = 1 end
+	return math.max(1, math.min(20, math.floor(n)))
+end
+
+local function is_preload_candidate(url)
+	if not url or url == "" or failedUrls[url] then return false end
+	if is_domain_in_list(url, "exclude_preload") then return false end
+	local clean = (url:match("^([^?#]+)") or ""):lower()
+	if clean:match("%.zip$") or clean:match("%.rar$") or clean:match("%.7z$") or clean:match("%.cb[zr]$") then return false end
+	for pat in opts.url_patterns:gmatch("[^,]+") do
+		if url:match(pat) then return true end
+	end
+	return false
+end
+
+continue_queue = function()
+	if not preloading_first and get_preload_ahead() > 1 then
+		mp.add_timeout(0, function() if not preloading_first then DL() end end)
+	end
 end
 
 DL = function()
@@ -1435,18 +1432,24 @@ DL = function()
 	if preloading_first then
 		target_idx = index
 	else
-		if count <= 1 then
-			return
-		end
+		if count <= 1 then return end
+		local depth = get_preload_ahead()
 		local loop_playlist = mp.get_property("loop-playlist")
-		if index == count - 1 then
-			if loop_playlist == "inf" or loop_playlist == "force" then
-				index = -1
-			else
-				return
+		local loop_enabled = loop_playlist == "inf" or loop_playlist == "force"
+		for offset = 1, math.min(depth, count - 1) do
+			local candidate = index + offset
+			if candidate >= count then
+				if loop_enabled then candidate = candidate % count else break end
+			end
+			if candidate ~= index then
+				local url = mp.get_property("playlist/" .. candidate .. "/filename")
+				if is_preload_candidate(url) then
+					target_idx = candidate
+					break
+				end
 			end
 		end
-		target_idx = index + 1
+		if not target_idx then return end
 	end
 
 	local nextItem = mp.get_property("playlist/" .. target_idx .. "/filename")
@@ -1469,7 +1472,7 @@ DL = function()
 		return
 	end
 
-	if autoRefererOrigin ~= "" and not nextItem:find(autoRefererOrigin, 1, true) then
+	if autoRefererOrigin ~= "" and (nextItem:match("^(https?://[^/]+)") or ""):lower() ~= autoRefererOrigin:lower() then
 		autoReferer = ""
 		autoRefererOrigin = ""
 	end
@@ -1564,7 +1567,7 @@ DL = function()
 		args = addOPTS(args, false)
 		local getFormat = true
 		for _, v in pairs(args) do
-			if v == "-f" or v == "--format" then
+			if v == "-f" or v == "--format" or v:match("^%-%-format=") or v:match("^%-f=") then
 				getFormat = false
 			end
 		end
@@ -1688,7 +1691,9 @@ local function clearExpiredCache()
 	for _, entry in ipairs(entries) do
 		local full_path = cachePath .. pathSep .. entry
 		local info = utils.file_info(full_path)
-		if info and info.mtime and (now - info.mtime) > min_age_seconds then
+		local playing = mp.get_property("path") or ""
+		local active = destination ~= "" and full_path:sub(1, #destination + 1) == destination .. "."
+		if info and info.mtime and (now - info.mtime) > min_age_seconds and full_path ~= playing and not active then
 			os.remove(full_path)
 		end
 	end
