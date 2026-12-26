@@ -225,7 +225,55 @@ for i = 1, 99 do
 		additionalOpts[key] = opts[key]
 	end
 end
+-- Safe cache directory fallback for Windows and Unix.
+local function unsafe_cache_dir(path)
+    if type(path) ~= "string" or path == "" then return true end
+    local normalized = path:gsub("\\", "/"):gsub("/+$", "")
+    if normalized == "" or normalized == "." or normalized == ".." then return true end
+    if normalized:match("^[A-Za-z]:$") then return true end
+    if normalized:match("^[A-Za-z]:[^/]") then return true end -- drive-relative path
+    if normalized:match("^//[^/]+/[^/]+$") then return true end -- UNC share root
+    if normalized:match("^//[^/]+$") then return true end
+    if not platform_is_windows and normalized:sub(1, 1) ~= "/" then return true end
+    if platform_is_windows and not normalized:match("^[A-Za-z]:/") and not normalized:match("^//") then return true end
+    return false
+end
+
+local function safe_cache_fallback()
+    local base
+    if platform_is_windows then
+        base = os.getenv("TEMP") or os.getenv("TMP")
+        if not base or unsafe_cache_dir(base) then
+            base = os.getenv("LOCALAPPDATA")
+        end
+        if not base or unsafe_cache_dir(base) then return nil end
+    else
+        base = os.getenv("TMPDIR") or "/tmp"
+        if unsafe_cache_dir(base) then base = "/tmp" end
+    end
+    local fallback = base:gsub("[/\\]+$", "") .. pathSep .. "ytdl"
+    if unsafe_cache_dir(fallback) then return nil end
+    return fallback
+end
+
+local unsafe_temp_disabled = false
+local original_temp = opts.temp
+if unsafe_cache_dir(opts.temp) then
+    local fallback = safe_cache_fallback()
+    if fallback then
+        opts.temp = fallback
+        print("[ytdl_preload] Unsafe temp " .. tostring(original_temp) .. "; fallback " .. fallback)
+    else
+        unsafe_temp_disabled = true
+        print("[ytdl_preload] No safe temp directory available; preload disabled")
+    end
+end
+
 local cachePath = mp.command_native({"expand-path", opts.temp})
+if type(cachePath) ~= "string" or cachePath == "" then
+    unsafe_temp_disabled = true
+    cachePath = ""
+end
 
 local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no-windows-filenames"
 local chaptersByID = {}
@@ -428,6 +476,7 @@ local function snapshot_cache_files()
 end
 
 local function cleanup_new_orphan_files(before_snap)
+    if unsafe_temp_disabled then return end
 	-- A directory-wide snapshot is not proof of ownership: other scripts can write here.
 	-- Do not delete files created by another subprocess or player.
 	return
@@ -448,6 +497,7 @@ local function reset_preload_state()
 end
 
 local function deletePreload(file, has_ext)
+    if unsafe_temp_disabled then return end
 	if not file or file == "" then return end
 	_, file = utils.split_path(file)
 	if has_ext then
@@ -1415,6 +1465,10 @@ continue_queue = function()
 end
 
 DL = function()
+    if unsafe_temp_disabled then
+        if preloading_first then release_first_hook() end
+        return
+    end
 	local currentEnabledOpt = mp.get_opt("enable_ytdl_preload")
 	if currentEnabledOpt ~= lastEnabledOpt then
 		lastEnabledOpt = currentEnabledOpt
@@ -1667,6 +1721,7 @@ end)
 mp.register_event("file-loaded", DL)
 
 local function clearCacheDir(mode)
+    if unsafe_temp_disabled then return end
 	local entries = utils.readdir(cachePath, "files")
 	if entries then
 		for _, entry in ipairs(entries) do
@@ -1682,6 +1737,7 @@ local function clearCacheDir(mode)
 end
 
 local function clearExpiredCache()
+    if unsafe_temp_disabled then return end
 	local entries = utils.readdir(cachePath, "files")
 	if not entries then return end
 	local now = os.time()
@@ -1727,7 +1783,7 @@ mp.register_event("shutdown", function()
 end)
 
 local startup_opt = mp.get_opt(mp.get_script_name() .. "-clear_cache_on_startup") or opts.clear_cache_on_startup
-if is_true(startup_opt) then
+if is_true(startup_opt) and not unsafe_temp_disabled then
 	clearExpiredCache()
 	os.remove(cachePath .. pathSep .. "temp.files")
 end
