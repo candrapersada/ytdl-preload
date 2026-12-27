@@ -17,6 +17,11 @@
 -- url_patterns=^https?://,^ftps?://
 -- wait_timeout=0
 -- max_duration=0
+-- retry_stalled=yes
+-- stall_timeout=120
+-- max_retries=2
+-- check_ffmpeg=yes
+-- ffmpeg_path=ffmpeg
 -- osd_notifications=yes
 -- ytdl_opt1=--audio-multistreams
 -- ytdl_opt2=--video-multistreams
@@ -89,7 +94,12 @@ local opts = {
 	osd_notifications = "true", -- show OSD notifications when preload finishes or fails (yes/no)
 	single_download = "false", -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no/non-youtube/domains)
 	preload_first = "false", -- preload selected item before playback
-	preload_ahead = 1 -- number of following playlist entries to preload sequentially (1..20)
+	preload_ahead = 1, -- number of following playlist entries to preload sequentially (1..20)
+	retry_stalled = "yes", -- retry only when progress stalls
+	stall_timeout = 120, -- seconds without progress
+	max_retries = 2, -- additional attempts after initial attempt
+	check_ffmpeg = "yes", -- detect ffmpeg before using remux/merge
+	ffmpeg_path = "ffmpeg" -- executable name or full path
 }
 local toggleFaults = ""
 local togglePreloadFirst = ""
@@ -386,6 +396,17 @@ local function findYTDLP()
 	end
 end
 --end ytdl_hook
+-- ffmpeg is required by this script's fixed .mkv/.mka output pipeline.
+-- Without it, skip preloading and let mpv/ytdl_hook play the original URL.
+local ffmpeg_available = true
+if is_true(opts.check_ffmpeg) then
+	local ffmpeg_bin = tostring(opts.ffmpeg_path or "ffmpeg")
+	local status, _, result = exec({ffmpeg_bin, "-version"})
+	ffmpeg_available = (status == 0 and result and result.error_string ~= "init")
+	if not ffmpeg_available then
+		print("[ytdl_preload] ffmpeg not found: remux-video and single-process merge disabled; original URLs retained")
+	end
+end
 
 local title = ""
 local cleanTitle = ""
@@ -401,6 +422,10 @@ local videoDone = false
 local audioDone = false
 local downloadFailed = false
 local downloadSession = 0
+local stallWatchdog
+local stallLastChange = os.time()
+local stallLastBytes = -1
+local stallRetries = {}
 local failedUrls = {}
 
 -- State for preload_first
@@ -483,6 +508,7 @@ local function cleanup_new_orphan_files(before_snap)
 end
 
 local function reset_preload_state()
+	if stallWatchdog then stallWatchdog:kill() end
 	nextIndex = nil
 	nextFile = ""
 	caught = true
@@ -517,6 +543,7 @@ local function deletePreload(file, has_ext)
 end
 
 local function abort_downloads()
+	if stallWatchdog then stallWatchdog:kill() end
 	downloadSession = downloadSession + 1
 	if waiter then
 		waiter:kill()
@@ -614,6 +641,7 @@ local function apply_fault_policy(reason_msg, pre_snapshot)
 		chaptersByPath[destination .. ".mkv"] = nil
 	end
 
+	if target_url then stallRetries[target_url] = nil end
 	local keep = should_keep_fault(target_url)
 	local reason = reason_msg or "Download error"
 	local current_entry = target_idx and mp.get_property("playlist/" .. target_idx .. "/filename")
@@ -832,6 +860,7 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	end
 
 	local was_first = preloading_first
+	if nextFile ~= "" then stallRetries[nextFile] = nil end
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
 	local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str)
 
@@ -887,6 +916,63 @@ waiter = mp.add_periodic_timer(0.25, function()
 		print("---preload timeout reached, aborting---")
 		handle_download_failure("Timeout")
 	end
+end, true)
+
+-- Stall detection: monitors metadata phase and output file growth.
+-- Two retries means up to three attempts total.
+local function stalled_bytes()
+	if destination == "" then return 0 end
+	local total = 0
+	for _, ext in ipairs({".mkv", ".mka", ".temp.mkv", ".temp.mka", ".info.json"}) do
+		local info = utils.file_info(destination .. ext)
+		if info and info.size then total = total + info.size end
+	end
+	return total
+end
+
+stallWatchdog = mp.add_periodic_timer(1, function()
+	if caught or downloadFailed or nextFile == "" then
+		stallWatchdog:kill()
+		return
+	end
+	local bytes = stalled_bytes()
+	if bytes ~= stallLastBytes then
+		stallLastBytes = bytes
+		stallLastChange = os.time()
+		return
+	end
+	local timeout = tonumber(mp.get_opt(mp.get_script_name() .. "-stall_timeout") or opts.stall_timeout) or 120
+	if timeout <= 0 then return end
+	if os.time() - stallLastChange < timeout then return end
+	local url = nextFile
+	local index = nextIndex
+	local max_retry = tonumber(mp.get_opt(mp.get_script_name() .. "-max_retries") or opts.max_retries) or 2
+	max_retry = math.max(0, math.min(2, math.floor(max_retry)))
+	local count = stallRetries[url] or 0
+	local enabled_retry = mp.get_opt(mp.get_script_name() .. "-retry_stalled") or opts.retry_stalled
+	if not is_true(enabled_retry) or count >= max_retry then
+		stallWatchdog:kill()
+		apply_fault_policy("Stalled download", nil)
+		return
+	end
+	if index == nil or mp.get_property("playlist/" .. index .. "/filename") ~= url then
+		stallWatchdog:kill()
+		return
+	end
+	stallRetries[url] = count + 1
+	print(string.format("[ytdl_preload] Stalled URL retry %d/%d: %s", count + 1, max_retry, url))
+	notify_osd("Preload stalled, retry " .. (count + 1) .. "/" .. max_retry, 3)
+	abort_downloads()
+	if title ~= "" then deletePreload(title, false) end
+	if dvID ~= "" then chaptersByID[dvID] = nil end
+	reset_preload_state()
+	mp.add_timeout(0.1, function()
+		if mp.get_property("playlist/" .. index .. "/filename") == url then
+			DL()
+		elseif preloading_first then
+			release_first_hook()
+		end
+	end)
 end, true)
 
 --from ytdl_hook
@@ -1387,7 +1473,7 @@ local function download_files(_, result, _, pre_snapshot)
 					restrictFilenames,
 					"--no-playlist",
 					"--no-part",
-					"-o", cachePath .. pathSep .. title .. ".mka",
+					"-o", cachePath .. pathSep .. title .. ".audio.%(ext)s",
 					"--load-info-json", infojson_path
 				}
 				args = addOPTS(args, true)
@@ -1401,6 +1487,7 @@ local function download_files(_, result, _, pre_snapshot)
 					if not res or res.killed_by_us or res.status ~= 0 then
 						handle_download_failure("Audio error")
 					else
+						os.rename(cachePath .. pathSep .. title .. ".audio.mka", cachePath .. pathSep .. title .. ".mka")
 						audioDone = true
 					end
 				end)
@@ -1416,7 +1503,7 @@ local function download_files(_, result, _, pre_snapshot)
 			restrictFilenames,
 			"--no-playlist",
 			"--no-part",
-			"-o", cachePath .. pathSep .. title .. ".mkv",
+			"-o", cachePath .. pathSep .. title .. ".video.%(ext)s",
 			"--load-info-json", infojson_path
 		}
 		args = addOPTS(args, true)
@@ -1430,12 +1517,15 @@ local function download_files(_, result, _, pre_snapshot)
 			if not res or res.killed_by_us or res.status ~= 0 then
 				handle_download_failure("Video error")
 			else
+				os.rename(cachePath .. pathSep .. title .. ".video.mkv", cachePath .. pathSep .. title .. ".mkv")
 				videoDone = true
 			end
 		end)
 	end
 
 	waits = 0
+	stallLastBytes = -1
+	stallLastChange = os.time()
 	waiter:resume()
 end
 
@@ -1465,6 +1555,10 @@ continue_queue = function()
 end
 
 DL = function()
+	if not ffmpeg_available then
+		if preloading_first then release_first_hook() end
+		return
+	end
     if unsafe_temp_disabled then
         if preloading_first then release_first_hook() end
         return
@@ -1634,6 +1728,9 @@ DL = function()
 		end
 
 		downloadSession = downloadSession + 1
+		stallLastBytes = -1
+		stallLastChange = os.time()
+		if is_true(mp.get_opt(mp.get_script_name() .. "-retry_stalled") or opts.retry_stalled) then stallWatchdog:resume() end
 		local currentSession = downloadSession
 
 		JsonDownloadHandle = mp.command_native_async({
@@ -1650,6 +1747,7 @@ DL = function()
 end
 
 mp.add_hook("on_load", 10, function(hook)
+	if not ffmpeg_available then return end
 	if not enabled then
 		return
 	end
