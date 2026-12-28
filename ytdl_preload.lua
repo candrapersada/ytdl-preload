@@ -400,9 +400,13 @@ end
 -- Without it, skip preloading and let mpv/ytdl_hook play the original URL.
 local ffmpeg_available = true
 if is_true(opts.check_ffmpeg) then
-	local ffmpeg_bin = tostring(opts.ffmpeg_path or "ffmpeg")
+	local ffmpeg_bin = tostring(mp.get_opt(mp.get_script_name() .. "-ffmpeg_path") or opts.ffmpeg_path or "ffmpeg"):gsub('^"(.*)"$', '%1')
+	if platform_is_windows and ffmpeg_bin:lower() ~= "ffmpeg"
+		and not ffmpeg_bin:lower():match("%.exe$") then
+		ffmpeg_bin = ffmpeg_bin .. ".exe"
+	end
 	local status, _, result = exec({ffmpeg_bin, "-version"})
-	ffmpeg_available = (status == 0 and result and result.error_string ~= "init")
+	ffmpeg_available = (status == 0 and result ~= nil and result.error_string ~= "init")
 	if not ffmpeg_available then
 		print("[ytdl_preload] ffmpeg not found: remux-video and single-process merge disabled; original URLs retained")
 	end
@@ -1038,6 +1042,26 @@ local function split_cli_args(str)
 	return args
 end
 
+-- Derive yt-dlp's ffmpeg directory from the configured executable.
+-- Keep explicit --ffmpeg-location from ytdl_opt or ytdl-raw-options authoritative.
+local function configured_ffmpeg_location()
+	local configured = tostring(mp.get_opt(mp.get_script_name() .. "-ffmpeg_path") or opts.ffmpeg_path or "ffmpeg")
+	configured = configured:gsub('^"(.*)"$', '%1')
+	if configured == "" or configured:lower() == "ffmpeg" or configured:lower() == "ffmpeg.exe" then return nil end
+	local directory = configured:match("^(.*)[/\\][^/\\]+$")
+	if not directory or directory == "" then return nil end
+	return directory
+end
+
+local function has_ffmpeg_location(args)
+	for _, value in ipairs(args) do
+		if value == "--ffmpeg-location" or value:match("^%-%-ffmpeg%-location=") then
+			return true
+		end
+	end
+	return false
+end
+
 local function addOPTS(old, fdrop)
 	local has_referer = false
 	for i = 1, 99 do
@@ -1121,6 +1145,11 @@ local function addOPTS(old, fdrop)
 		end
 	end
 
+	local location = configured_ffmpeg_location()
+	if location and not has_ffmpeg_location(old) then
+		table.insert(old, "--ffmpeg-location")
+		table.insert(old, location)
+	end
 	return old
 end
 
