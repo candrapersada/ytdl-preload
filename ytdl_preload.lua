@@ -1,3 +1,24 @@
+-- EXAMPLES: ytdl_preload.conf (no inline comments after values)
+-- exclude_expand=youtube
+-- exclude_expand=non-youtube,direct,example.com
+-- exclude_preload=direct
+-- exclude_preload=youtube,example.com
+-- preload_first=youtube,non-youtube
+-- keep_faults=direct,example.com
+-- single_download=no
+-- single_download=youtube,example.com
+-- See ytdl_preload_example.conf for all settings and alternatives.
+
+-- RULE OPTIONS (exclude_expand / exclude_preload / preload_first)
+-- Comma-separated: youtube,non-youtube,direct,example.com,sub.example.org
+-- yes/all = match every URL; no/false/none = match none.
+-- A domain matches itself and subdomains, not unrelated lookalike hosts.
+-- Example: exclude_expand=youtube,example.com
+-- Example: exclude_preload=direct,streaming.example.org
+-- Example: preload_first=youtube,non-youtube (all supported URLs)
+-- Command-line script-opt overrides the corresponding .conf rule.
+-- NOTE: "direct" recognizes media URL extensions, not all HTTP video pages.
+
 ----------------------
 -- #example ytdl_preload.conf
 -- # make sure lines do not have trailing whitespace
@@ -144,6 +165,36 @@ local function extract_host(url)
 	return (host or ""):lower()
 end
 
+-- Shared URL rule matcher: yes/no, youtube, non-youtube, direct, domain/subdomain.
+-- Domain matches are host-boundary aware (example.com also matches a.example.com).
+local function matches_url_rules(url, rules)
+    if not url or url == "" then return false end
+    local raw = tostring(rules or ""):lower()
+    local host = extract_host(url)
+    local youtube = is_youtube_url(url)
+    local direct = is_direct_media_url(url)
+    for token in raw:gmatch("[^,%s]+") do
+        if token == "yes" or token == "true" or token == "all" then
+            return true
+        elseif token == "no" or token == "false" or token == "none" or token == "off" then
+            -- Explicit negative tokens never match, other comma-separated rules still can.
+        elseif (token == "youtube" or token == "yt") and youtube then
+            return true
+        elseif (token == "non-youtube" or token == "nonyoutube" or token == "non_youtube" or token == "other") and not youtube then
+            return true
+        elseif (token == "direct" or token == "direct_link" or token == "direct-link" or token == "media") and direct then
+            return true
+        else
+            local domain = token:gsub("^[%a][%w+%.%-]*://", ""):gsub("/.*$", ""):gsub(":%d+$", ""):gsub("%.$", "")
+            if domain:find("%.", 1) and (host == domain or
+                (#host > #domain and host:sub(-(#domain + 1)) == "." .. domain)) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function get_raw_keep_faults()
 	if toggleFaults ~= "" then
 		return toggleFaults
@@ -164,6 +215,7 @@ local function should_keep_fault(url)
 		return true
 	end
 
+	if matches_url_rules(url, raw) then return true end
 	local is_direct = is_direct_media_url(url)
 	local is_yt = is_youtube_url(url)
 
@@ -1160,22 +1212,10 @@ local lastExpandOpt = mp.get_opt("expand_playlist_preload")
 local expandPlaylist = not is_false(lastExpandOpt)
 
 local function is_domain_in_list(url, opt_key)
-	if not url or url == "" then return false end
-	local list = opts[opt_key] or ""
-	local opt_val = mp.get_opt(opt_key) or mp.get_opt(mp.get_script_name() .. "-" .. opt_key)
-	if opt_val and opt_val ~= "" then
-		list = list ~= "" and (list .. "," .. opt_val) or opt_val
-	end
-	local host = extract_host(url)
-	for domain in list:gmatch("[^,%s]+") do
-		local clean_dom = domain:lower():gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
-		if clean_dom ~= "" then
-			if host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom) then
-				return true
-			end
-		end
-	end
-	return false
+    local override = mp.get_opt(mp.get_script_name() .. "-" .. opt_key)
+    if override == nil then override = mp.get_opt(opt_key) end
+    local rules = override ~= nil and override or opts[opt_key]
+    return matches_url_rules(url, rules)
 end
 
 local function should_preload_first(url)
@@ -1198,28 +1238,7 @@ local function should_preload_first(url)
 		return true
 	end
 
-	local is_yt = is_youtube_url(url)
-	local is_direct = is_direct_media_url(url)
-	local host = extract_host(url)
-
-	for token in raw:gmatch("[^,%s]+") do
-		if token == "true" or token == "yes" or token == "all" then
-			return true
-		elseif (token == "non-youtube" or token == "nonyoutube" or token == "non_youtube" or token == "other") and not is_yt then
-			return true
-		elseif (token == "youtube" or token == "yt") and is_yt then
-			return true
-		elseif (token == "direct" or token == "direct_link" or token == "direct-link" or token == "media") and is_direct then
-			return true
-		else
-			local clean_dom = token:gsub("^[%a][%w%+%-%.]*://", ""):gsub("/.*$", "")
-			if clean_dom ~= "" and (host == clean_dom or (#host > #clean_dom and host:sub(-(#clean_dom + 1)) == "." .. clean_dom)) then
-				return true
-			end
-		end
-	end
-
-	return false
+	return matches_url_rules(url, raw)
 end
 
 local function rename_generic_files(old_base, new_base)
