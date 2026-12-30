@@ -1,23 +1,16 @@
--- EXAMPLES: ytdl_preload.conf (no inline comments after values)
--- exclude_expand=youtube
--- exclude_expand=non-youtube,direct,example.com
--- exclude_preload=direct
--- exclude_preload=youtube,example.com
--- preload_first=youtube,non-youtube
--- keep_faults=direct,example.com
--- single_download=no
--- single_download=youtube,example.com
--- See ytdl_preload_example.conf for all settings and alternatives.
-
--- RULE OPTIONS (exclude_expand / exclude_preload / preload_first)
--- Comma-separated: youtube,non-youtube,direct,example.com,sub.example.org
--- yes/all = match every URL; no/false/none = match none.
--- A domain matches itself and subdomains, not unrelated lookalike hosts.
--- Example: exclude_expand=youtube,example.com
--- Example: exclude_preload=direct,streaming.example.org
--- Example: preload_first=youtube,non-youtube (all supported URLs)
--- Command-line script-opt overrides the corresponding .conf rule.
--- NOTE: "direct" recognizes media URL extensions, not all HTTP video pages.
+-- PATCH NOTES (English)
+-- This version retains the original FFmpeg-based MKV/MKA download pipeline.
+-- Without FFmpeg, preload is skipped and the original URL is preserved.
+-- URL rules for exclude_expand, exclude_preload, preload_first and keep_faults
+-- support youtube, non-youtube, direct and domain names where applicable.
+-- Rules can be combined with commas, for example: direct,example.com.
+-- single_download=no keeps the existing parallel-download preference.
+-- stall_timeout=300 is recommended in ytdl_preload.conf; this does not
+-- change the Lua default or eliminate false stall detection while FFmpeg
+-- remuxes/merges without changes to monitored file sizes.
+-- max_retries=2 allows up to two retries after the initial attempt.
+-- Do not add inline comments after option values in the .conf file.
+-- Keep a backup before replacing the active script.
 
 ----------------------
 -- #example ytdl_preload.conf
