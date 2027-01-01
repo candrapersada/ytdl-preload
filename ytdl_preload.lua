@@ -26,6 +26,7 @@
 -- single_download=no
 -- preload_first=yes
 -- preload_ahead=3  # URL 2, 3, 4 after the selected item; 1 = original behavior
+-- remove_previous=10
 -- exclude_expand=
 -- exclude_preload=
 -- url_patterns=^https?://,^ftps?://
@@ -51,6 +52,8 @@
 -- #   non-youtube    -> keep all failed non-YouTube URLs, remove failed YouTube URLs
 -- #   direct,youtube -> combine multiple rules separated by commas (e.g., direct,non-youtube)
 
+-- # remove_previous=10: keep 10 previous entries cached; older entries revert to original URLs.
+-- # 0 disables restoration and deletion. Only cache files owned by this session are deleted.
 -- # single_download options:
 -- #   no / false                  -> parallel download (.mkv + .mka) unless format has >1 '+' (default)
 -- #   yes / true                  -> single yt-dlp process (download & mux into .mkv) for all URLs
@@ -109,6 +112,7 @@ local opts = {
 	single_download = "false", -- download and mux video+audio in a single yt-dlp process into one .mkv instead of parallel .mkv + .mka (yes/no/non-youtube/domains)
 	preload_first = "false", -- preload selected item before playback
 	preload_ahead = 1, -- number of following playlist entries to preload sequentially (1..20)
+	remove_previous = 10, -- 0 disables; restore cached entries older than N positions to original URLs
 	retry_stalled = "yes", -- retry only when progress stalls
 	stall_timeout = 120, -- seconds without progress
 	max_retries = 2, -- additional attempts after initial attempt
@@ -334,6 +338,26 @@ local restrictFilenames = platform_is_windows and "--windows-filenames" or "--no
 local chaptersByID = {}
 local chaptersByPath = {}
 local urlCacheIndex = {}
+local destination
+-- Track replacements by mpv playlist entry ID, not by mutable playlist index.
+local restoredEntries = {}
+local cacheOwners = {}
+local pendingCacheDeletes = {}
+local function playlist_items()
+    local list = mp.get_property_native("playlist")
+    return type(list) == "table" and list or {}
+end
+local function entry_key(entry)
+    return entry and entry.id and tostring(entry.id) or nil
+end
+local function remove_previous_limit()
+    local raw = mp.get_opt(mp.get_script_name() .. "-remove_previous")
+    if raw == nil then raw = opts.remove_previous end
+    local n = tonumber(raw) or 0
+    if n ~= n or n < 0 then return 0 end
+    return math.min(100000, math.floor(n))
+end
+
 local AudioDownloadHandle = nil
 local VideoDownloadHandle = nil
 local JsonDownloadHandle = nil
@@ -459,7 +483,7 @@ end
 
 local title = ""
 local cleanTitle = ""
-local destination = ""
+destination = ""
 local fAudio = ""
 local dvID = ""
 local waits = 0
@@ -658,6 +682,82 @@ local function replace_playlist_entry(idx, url, load_opts)
 	end
 	is_modifying_playlist = false
 	return true, was_active
+end
+
+-- Restore only inactive entries; never call playlist-play-index here.
+local function restore_old_entries()
+    local limit = remove_previous_limit()
+    if limit == 0 or unsafe_temp_disabled or is_modifying_playlist or preloading_first then return end
+    local pos = tonumber(mp.get_property("playlist-pos"))
+    if not pos or pos < 0 then return end
+    local playing = tonumber(mp.get_property("playlist-playing-pos")) or pos
+    local list = playlist_items()
+    local cutoff = pos - limit
+    if cutoff <= 0 then return end
+    for i = 1, math.min(cutoff, #list) do
+        local idx = i - 1
+        local item = list[i]
+        local key = entry_key(item)
+        local record = key and restoredEntries[key]
+        if record and idx ~= playing and idx ~= pos and item.filename == record.cached then
+            -- Never restore a file being downloaded or currently played.
+            local active_download = (not caught and destination == record.base)
+            local active_path = mp.get_property("path") or ""
+            if not active_download and active_path ~= record.cached then
+                is_modifying_playlist = true
+                local ok = mp.command_native({name = "loadfile", url = record.url,
+                    flags = "insert-at", index = idx, options = ""})
+                if ok and ok.status ~= "error" then
+                    mp.commandv("playlist-remove", idx + 1)
+                    restoredEntries[key] = nil
+                    -- Defer deletion until the playlist no longer references this cache.
+                    pendingCacheDeletes[record.base] = true
+                end
+                is_modifying_playlist = false
+            end
+        end
+    end
+end
+
+local function delete_restored_cache()
+    if unsafe_temp_disabled then return end
+    local list = playlist_items()
+    local playing_path = mp.get_property("path") or ""
+    for base in pairs(pendingCacheDeletes) do
+        if cacheOwners[base] and base ~= destination and playing_path:sub(1, #base + 1) ~= base .. "." then
+            local in_use = false
+            for _, item in ipairs(list) do
+                local filename = item.filename or ""
+                if filename:sub(1, #base + 1) == base .. "." then in_use = true; break end
+            end
+            for _, record in pairs(restoredEntries) do
+                if record.base == base then in_use = true; break end
+            end
+            if not in_use then
+                local dir, name = utils.split_path(base)
+                if dir == cachePath .. pathSep then
+                    local entries = utils.readdir(cachePath, "files") or {}
+                    for _, file in ipairs(entries) do
+                        if file:sub(1, #name + 1) == name .. "." then
+                            os.remove(cachePath .. pathSep .. file)
+                        end
+                    end
+                    cacheOwners[base] = nil
+                    pendingCacheDeletes[base] = nil
+                    for url, cached in pairs(urlCacheIndex) do
+                        if cached == name then urlCacheIndex[url] = nil end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function schedule_previous_cleanup()
+    mp.add_timeout(0, function()
+        restore_old_entries()
+        delete_restored_cache()
+    end)
 end
 
 local DL
@@ -911,7 +1011,16 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	local was_first = preloading_first
 	if nextFile ~= "" then stallRetries[nextFile] = nil end
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
-	local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str)
+	local source_url = nextFile
+    local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str)
+    if replaced and source_url and source_url ~= "" then
+        local item = playlist_items()[nextIndex + 1]
+        local key = entry_key(item)
+        if key then
+            restoredEntries[key] = {url = source_url, base = fdestination, cached = target_mkv}
+            cacheOwners[fdestination] = true
+        end
+    end
 
 	if replaced then
 		if was_first then
@@ -1853,11 +1962,15 @@ end)
 mp.observe_property("playlist-pos", "number", function(_, pos)
 	if is_modifying_playlist or preloading_first then return end
 	if pos and pos >= 0 then
+        schedule_previous_cleanup()
 		DL()
 	end
 end)
 
-mp.register_event("file-loaded", DL)
+mp.register_event("file-loaded", function()
+    schedule_previous_cleanup()
+    DL()
+end)
 
 local function clearCacheDir(mode)
     if unsafe_temp_disabled then return end
