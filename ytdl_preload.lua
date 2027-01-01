@@ -908,35 +908,10 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 		urlCacheIndex[nextFile] = dtitle
 	end
 
-	local was_first = preloading_first and nextFile == first_url_handled
+	local was_first = preloading_first
 	if nextFile ~= "" then stallRetries[nextFile] = nil end
 	local opts_str = audio .. subs .. "force-media-title=%" .. #displayTitle .. "%" .. displayTitle .. ",demuxer-max-back-bytes=1MiB,demuxer-max-bytes=3MiB,ytdl=no,script-opt=ytdl_preload-id=" .. dvID
-	local safe_index = nil
-	if nextFile ~= "" then
-		local count = tonumber(mp.get_property("playlist-count")) or 0
-		if nextIndex ~= nil and mp.get_property("playlist/" .. nextIndex .. "/filename") == nextFile then
-			safe_index = nextIndex
-		else
-			for i = 0, count - 1 do
-				if mp.get_property("playlist/" .. i .. "/filename") == nextFile then
-					safe_index = i
-					break
-				end
-			end
-		end
-	end
-	local replaced, switched_live = false, false
-	if safe_index ~= nil then
-		local selected = tonumber(mp.get_property("playlist-pos"))
-		local playing = tonumber(mp.get_property("playlist-playing-pos"))
-		local active = (selected ~= nil and selected == safe_index)
-			or (playing ~= nil and playing == safe_index)
-		if active and not preloading_first then
-			print("[ytdl_preload] Download finished; active playback left unchanged")
-		else
-			replaced, switched_live = replace_playlist_entry(safe_index, target_mkv, opts_str)
-		end
-	end
+	local replaced, switched_live = replace_playlist_entry(nextIndex, target_mkv, opts_str)
 
 	if replaced then
 		if was_first then
@@ -956,7 +931,7 @@ local function load_files(dtitle, fdestination, has_audio, is_from_cache)
 	end
 
 	reset_preload_state()
-	if switched_live or was_first or preloading_first then
+	if switched_live or was_first then
 		DL()
 	else
 		continue_queue()
@@ -1006,11 +981,6 @@ end
 
 stallWatchdog = mp.add_periodic_timer(1, function()
 	if caught or downloadFailed or nextFile == "" then
-		stallWatchdog:kill()
-		return
-	end
-	-- FFmpeg postprocessing is not observable via output-file growth.
-	if VideoDownloadHandle or AudioDownloadHandle then
 		stallWatchdog:kill()
 		return
 	end
@@ -1382,8 +1352,6 @@ local function download_files(_, result, _, pre_snapshot)
 
 			print("playlist detected. expanding " .. #resolved_entries .. " valid entries")
 			local insert_pos = nextIndex
-			local expansion_start = insert_pos
-			local was_first_expansion = preloading_first and nextFile == first_url_handled
 			local current_ref = mp.get_property("referrer") or ""
 			local active_ref = (current_ref ~= "" and current_ref) or autoReferer
 
@@ -1410,18 +1378,7 @@ local function download_files(_, result, _, pre_snapshot)
 			mp.commandv("playlist-remove", insert_pos)
 			is_modifying_playlist = false
 			reset_preload_state()
-			if was_first_expansion then
-				-- Inserting before the selected playlist URL moves its position;
-				-- deleting that URL can leave playlist-pos=-1. Select the first
-				-- expanded entry explicitly instead of letting mpv choose another.
-				print("[ytdl_preload] Expansion: restoring selected entry at " .. tostring(expansion_start))
-				release_first_hook()
-				if mp.get_property("playlist/" .. expansion_start .. "/filename") == resolved_entries[1].url then
-					mp.commandv("playlist-play-index", expansion_start)
-				end
-			else
-				DL()
-			end
+			DL()
 		else
 			print("empty playlist detected. abort preload")
 			if preloading_first then
@@ -1608,7 +1565,6 @@ local function download_files(_, result, _, pre_snapshot)
 	end
 
 	waits = 0
-	if stallWatchdog then stallWatchdog:kill() end
 	stallLastBytes = -1
 	stallLastChange = os.time()
 	waiter:resume()
@@ -1634,9 +1590,7 @@ local function is_preload_candidate(url)
 end
 
 continue_queue = function()
-	if preloading_first then
-		mp.add_timeout(0, function() if preloading_first and caught then DL() end end)
-	elseif get_preload_ahead() > 1 then
+	if not preloading_first and get_preload_ahead() > 1 then
 		mp.add_timeout(0, function() if not preloading_first then DL() end end)
 	end
 end
@@ -1727,8 +1681,23 @@ DL = function()
 		return
 	end
 
-	-- Do not cancel in-progress yt-dlp/FFmpeg on playlist position changes.
-	if not caught then return end
+	-- If already preloading this exact target entry, keep running
+	if not caught and nextIndex == target_idx and nextFile == nextItem then
+		return
+	end
+
+	-- If queue shifted or target URL changed mid-preload, cancel stale preload and start fresh
+	if not caught and (nextIndex ~= target_idx or nextFile ~= nextItem) then
+		abort_downloads()
+		local is_ready = (title ~= "") and videoDone and (fAudio == "" or audioDone)
+		if title ~= "" and not is_ready then
+			deletePreload(title, false)
+		end
+		if dvID ~= "" and not is_ready then
+			chaptersByID[dvID] = nil
+		end
+		reset_preload_state()
+	end
 
 	nextIndex = target_idx
 	nextFile = nextItem
@@ -1840,8 +1809,6 @@ mp.add_hook("on_load", 10, function(hook)
 		return
 	end
 
-	-- Defer the selected URL even if a background download is active.
-	-- DL will resume the selected target once the current job completes.
 	first_url_handled = path
 	preloading_first = true
 	first_load_hook = hook
@@ -1859,9 +1826,21 @@ mp.add_hook("on_unload", 50, function()
 		release_first_hook()
 	end
 
-	-- Navigation is not a reason to abort the active download.
-	if not caught then return end
+	local next_target_url = (nextIndex ~= nil) and mp.get_property("playlist/" .. nextIndex .. "/filename") or nil
 
+	if not caught and nextIndex ~= nil and next_target_url == nextFile then
+		return
+	end
+
+	abort_downloads()
+	local is_ready = (title ~= "") and videoDone and (fAudio == "" or audioDone)
+	if title ~= "" and not is_ready then
+		deletePreload(title, false)
+	end
+	if dvID ~= "" and not is_ready then
+		chaptersByID[dvID] = nil
+	end
+	reset_preload_state()
 end)
 
 mp.observe_property("playlist-count", "number", function(_, count)
